@@ -108,6 +108,32 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
+    """依據選擇的週期（日 / 周 / 年）轉換繪圖資料。"""
+    if freq_label == "日":
+        return df.copy()
+
+    rule = "W-FRI" if freq_label == "周" else "YE"
+    try:
+        resampled = (
+            df.set_index("date")
+            .resample(rule)
+            .agg({"Close": "last", "eps_ttm": "last"})
+            .dropna(subset=["Close", "eps_ttm"])
+            .reset_index()
+        )
+    except ValueError:
+        # 相容舊版 pandas (< 2.2) 使用 "Y"
+        resampled = (
+            df.set_index("date")
+            .resample("Y")
+            .agg({"Close": "last", "eps_ttm": "last"})
+            .dropna(subset=["Close", "eps_ttm"])
+            .reset_index()
+        )
+    return resampled
+
+
 # --------------------------- 台股資料抓取 ---------------------------
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -191,7 +217,7 @@ with st.sidebar:
             type="password",
             help="不填也可嘗試查詢；若遇到 API 次數或權限限制，可至 FinMind 申請 Token。",
         )
-        band_count = st.selectbox("河流倍數層數", [5, 6], index=0)
+        band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
         run_btn = st.form_submit_button(
             "產生河流圖",
             type="primary",
@@ -274,13 +300,6 @@ if valid_pe.empty:
     st.warning("檢視期間內沒有可用的正本益比資料，可能是 EPS 長期為負或 PE 過高。")
     st.stop()
 
-percentiles = (
-    [10, 30, 50, 70, 90]
-    if band_count == 5
-    else [10, 26, 42, 58, 74, 90]
-)
-multiples = np.percentile(valid_pe.to_numpy(), percentiles)
-
 latest = df.iloc[-1]
 curr_price = float(latest["Close"])
 curr_eps = float(latest["eps_ttm"])
@@ -319,6 +338,68 @@ st.caption(
     "最新 PE 若高於 120 倍仍會如實顯示，但不納入河流倍數統計。"
 )
 
+# --------------------------- 圖表顯示控制列 ---------------------------
+
+ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.2, 1.4, 2.4])
+
+with ctrl_col1:
+    freq_label = st.radio(
+        "圖表顯示週期",
+        ["日", "周", "年"],
+        index=0,
+        horizontal=True,
+    )
+
+with ctrl_col2:
+    multiple_mode = st.radio(
+        "河流倍數模式",
+        ["自訂倍數", "依歷史分位數"],
+        index=0,
+        horizontal=True,
+    )
+
+default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
+
+with ctrl_col3:
+    if multiple_mode == "自訂倍數":
+        custom_input = st.text_input(
+            "自訂河流倍數（逗號分隔）",
+            value="10, 14, 18, 22, 26, 30",
+            help="輸入正數倍數，會自動由小到大排序繪製。",
+        )
+        try:
+            parsed = sorted(
+                {
+                    float(x.strip())
+                    for x in custom_input.split(",")
+                    if x.strip() and float(x.strip()) > 0
+                }
+            )
+            if len(parsed) >= 2:
+                multiples = np.array(parsed, dtype=float)
+            else:
+                st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
+                multiples = np.array(default_multiples, dtype=float)
+        except ValueError:
+            st.error("格式錯誤，請用逗號分隔數字（例如：10, 14, 18, 22, 26, 30）。")
+            multiples = np.array(default_multiples, dtype=float)
+    else:
+        percentiles = (
+            [10, 30, 50, 70, 90]
+            if band_count == 5
+            else [10, 26, 42, 58, 74, 90]
+        )
+        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
+        st.caption(
+            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
+        )
+
+plot_df = resample_plot_data(df, freq_label)
+
+if plot_df.empty:
+    st.warning("切換後的週期無可用資料，請調整檢視年數或週期。")
+    st.stop()
+
 # --------------------------- 河流圖 ---------------------------
 
 fig = go.Figure()
@@ -331,19 +412,19 @@ colors = [
 ]
 
 # EPS <= 0 的期間不繪製本益比河流，避免負值河流造成誤讀。
-positive_eps = df["eps_ttm"] > 0
+positive_eps = plot_df["eps_ttm"] > 0
 
 for i, multiple in enumerate(multiples):
-    band_y = (df["eps_ttm"] * multiple).where(positive_eps)
+    band_y = (plot_df["eps_ttm"] * multiple).where(positive_eps)
     fig.add_trace(
         go.Scatter(
-            x=df["date"],
+            x=plot_df["date"],
             y=band_y,
             mode="lines",
             line=dict(width=1, dash="dot"),
-            name=f"{multiple:.1f}x",
+            name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
             fill="tonexty" if i > 0 else None,
-            fillcolor=colors[min(i - 1, len(colors) - 1)] if i > 0 else None,
+            fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
             connectgaps=False,
             hovertemplate=f"{multiple:.1f}x：%{{y:.2f}} 元<extra></extra>",
         )
@@ -351,9 +432,9 @@ for i, multiple in enumerate(multiples):
 
 fig.add_trace(
     go.Scatter(
-        x=df["date"],
-        y=df["Close"],
-        mode="lines",
+        x=plot_df["date"],
+        y=plot_df["Close"],
+        mode="lines+markers" if freq_label == "年" else "lines",
         name="收盤價",
         line=dict(color="#111111", width=2.2),
         hovertemplate="收盤價：%{y:.2f} 元<extra></extra>",
@@ -361,7 +442,7 @@ fig.add_trace(
 )
 
 fig.update_layout(
-    title=f"{symbol} 台股本益比河流圖（近 {years} 年）",
+    title=f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）",
     xaxis_title="日期",
     yaxis_title="股價（元）",
     hovermode="x unified",
@@ -403,6 +484,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
         - 股價使用 FinMind 台股日資料的收盤價。
+        - 週期切換：周線以每週五收盤價為基準，年線以每年底收盤價為基準。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
