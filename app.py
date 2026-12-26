@@ -18,7 +18,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.title("📈 台股本益比河流圖")
+# 縮小主標題字體大小
+st.markdown(
+    "<h1 style='font-size: 1.6rem; margin-bottom: 0.2rem;'>📈 台股本益比河流圖</h1>",
+    unsafe_allow_html=True,
+)
 st.caption("以台股歷史收盤價及 FinMind 財報 EPS 計算 TTM 本益比，觀察歷史估值區間。")
 
 
@@ -475,7 +479,7 @@ for i, multiple in enumerate(multiples):
             fill="tonexty" if i > 0 else None,
             fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
             connectgaps=False,
-            hovertemplate=f"{multiple:g}x：%{{y:.2f}} 元<extra></extra>",
+            hoverinfo="skip",  # 不在提示框中顯示各倍數數值
         )
     )
 
@@ -491,10 +495,14 @@ fig.add_trace(
     )
 )
 
-# 1. 將標題獨立移到圖表外部，避免與 Plotly 畫布內的元件重疊
-st.subheader(f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）")
+# 1. 將圖表標題獨立移到外部、簡化文字並縮小字體
+st.markdown(
+    f"<div style='font-size: 1.15rem; font-weight: 600; margin: 0.4rem 0 0.2rem;'>"
+    f"{symbol} 河流圖（近 {years} 年）</div>",
+    unsafe_allow_html=True,
+)
 
-# 2. 調整 Plotly 版面：停用拖曳縮放（dragmode=False），保持畫面穩定
+# 2. 調整 Plotly 版面：停用拖曳縮放，並確保左側 Y 軸數字完整顯示不被切掉
 fig.update_layout(
     title=None,
     xaxis_title="",
@@ -508,14 +516,14 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=10, r=10, t=20, b=80),
+    margin=dict(l=50, r=10, t=20, b=80),
     height=520,
 )
-# 鎖定 X/Y 軸縮放，避免手機滑動或點擊時誤觸放大縮小
+# 鎖定 X/Y 軸縮放，並自動預留 Y 軸標籤空間
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
-fig.update_yaxes(fixedrange=True)
+fig.update_yaxes(fixedrange=True, automargin=True)
 
-# 3. 使用 components.html 注入重新設計的觸控狀態機
+# 3. 使用 components.html 注入觸控狀態機（只針對收盤價曲線觸發提示框）
 chart_config = {
     "displayModeBar": "hover",
     "displaylogo": False,
@@ -535,218 +543,194 @@ chart_config = {
 
 chart_html = fig.to_html(
     full_html=False,
-    include_plotlyjs="cdn",
+    include_plotlyjs=True,
     config=chart_config,
     div_id="pe-river-chart",
 )
 
-touch_script = """
-<style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    background: transparent;
-  }
-  #pe-river-chart {
-    width: 100% !important;
-    height: 520px !important;
-    -webkit-user-select: none;
-    user-select: none;
-    -webkit-touch-callout: none;
-  }
-</style>
-<script>
-  (function () {
-    const LONG_PRESS_MS = 250;   // 長按成立時間（毫秒）
-    const MOVE_TOLERANCE = 10;   // 允許的手指微動容許距離（像素）
+full_page_html = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    html, body {{
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent;
+    }}
+    #pe-river-chart {{
+      width: 100% !important;
+      height: 520px !important;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }}
+  </style>
+</head>
+<body>
+  {chart_html}
+  <script>
+    (function () {{
+      const LONG_PRESS_MS = 250;
+      const MOVE_TOLERANCE = 10;
 
-    function initTouchController() {
-      const plotDiv = document.getElementById("pe-river-chart");
-      if (!plotDiv || !plotDiv._fullLayout || !window.Plotly || !Plotly.Fx) {
-        setTimeout(initTouchController, 80);
-        return;
-      }
-
-      // 狀態機變數
-      let state = "idle"; // "idle" | "pending" | "active"
-      let pressTimer = null;
-      let startX = 0;
-      let startY = 0;
-      let latestX = 0;
-      let latestY = 0;
-      let blockMouseUntil = 0;
-
-      // 攔截手機瀏覽器放開後補發的合成滑鼠/點擊事件，避免提示框重新出現
-      const mouseGuardEvents = ["mousemove", "mouseover", "mousedown", "mouseup", "click"];
-      mouseGuardEvents.forEach(function (evtName) {
-        plotDiv.addEventListener(evtName, function (e) {
-          if (Date.now() < blockMouseUntil && e.isTrusted) {
-            e.stopPropagation();
-            e.preventDefault();
-          }
-        }, true);
-      });
-
-      function getPointIndexByClientX(clientX) {
-        const dragLayer = plotDiv.querySelector(".nsewdrag");
-        const xaxis = plotDiv._fullLayout.xaxis;
-        const closeTrace = plotDiv.data && plotDiv.data[plotDiv.data.length - 1];
-        if (!dragLayer || !xaxis || !closeTrace || !closeTrace.x || !closeTrace.x.length) {
-          return -1;
-        }
-
-        const rect = dragLayer.getBoundingClientRect();
-        const relX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-        const targetVal = xaxis.p2d(relX);
-        const targetTime = new Date(targetVal).getTime();
-
-        const xArr = closeTrace.x;
-        let closestIdx = 0;
-        let minDiff = Infinity;
-
-        for (let i = 0; i < xArr.length; i++) {
-          const t = new Date(xArr[i]).getTime();
-          const diff = Math.abs(t - targetTime);
-          if (diff < minDiff) {
-            minDiff = diff;
-            closestIdx = i;
-          }
-        }
-        return closestIdx;
-      }
-
-      function showHoverAtClientPos(clientX, clientY) {
-        const pointIdx = getPointIndexByClientX(clientX);
-        if (pointIdx < 0) return;
-
-        // 同步顯示所有曲線在該日期的數值（與 x unified 效果一致，且不依賴 mousemove）
-        const hoverTargets = [];
-        for (let i = 0; i < plotDiv.data.length; i++) {
-          hoverTargets.push({ curveNumber: i, pointNumber: pointIdx });
-        }
-
-        try {
-          Plotly.Fx.hover(plotDiv, hoverTargets, "xy");
-        } catch (err) {}
-      }
-
-      function clearHoverAll() {
-        try {
-          Plotly.Fx.unhover(plotDiv);
-        } catch (err) {}
-
-        plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {
-          el.remove();
-        });
-      }
-
-      function resetToIdle(shouldClear) {
-        if (pressTimer) {
-          clearTimeout(pressTimer);
-          pressTimer = null;
-        }
-        state = "idle";
-        if (shouldClear) {
-          clearHoverAll();
-          // 短暫封鎖瀏覽器後續可能補發的觸控相容滑鼠事件
-          blockMouseUntil = Date.now() + 450;
-          setTimeout(clearHoverAll, 40);
-          setTimeout(clearHoverAll, 120);
-        }
-      }
-
-      // --- 觸控事件（使用 capture 階段優先處理，避免與 Plotly 內部衝突） ---
-
-      plotDiv.addEventListener("touchstart", function (e) {
-        // 雙指以上操作：立即中止並清除 EPS
-        if (!e.touches || e.touches.length !== 1) {
-          resetToIdle(true);
+      function initTouchController() {{
+        const plotDiv = document.getElementById("pe-river-chart");
+        if (!plotDiv || !plotDiv._fullLayout || !window.Plotly || !Plotly.Fx) {{
+          setTimeout(initTouchController, 80);
           return;
-        }
+        }}
 
-        const touch = e.touches[0];
-        startX = touch.clientX;
-        startY = touch.clientY;
-        latestX = touch.clientX;
-        latestY = touch.clientY;
-        state = "pending";
+        let state = "idle"; // "idle" | "pending" | "active"
+        let pressTimer = null;
+        let startX = 0, startY = 0;
+        let latestX = 0, latestY = 0;
+        let blockMouseUntil = 0;
 
-        if (pressTimer) clearTimeout(pressTimer);
-        pressTimer = setTimeout(function () {
-          if (state === "pending") {
-            state = "active";
-            // 使用手指當下的最新座標（而非 touchstart 原始座標）
-            showHoverAtClientPos(latestX, latestY);
-          }
-        }, LONG_PRESS_MS);
-      }, { passive: true, capture: true });
+        ["mousemove", "mouseover", "mousedown", "mouseup", "click"].forEach(function (evtName) {{
+          plotDiv.addEventListener(evtName, function (e) {{
+            if (Date.now() < blockMouseUntil && e.isTrusted) {{
+              e.stopPropagation();
+              e.preventDefault();
+            }}
+          }}, true);
+        }});
 
-      plotDiv.addEventListener("touchmove", function (e) {
-        // 過程中變成雙指操作：立即取消並清除
-        if (!e.touches || e.touches.length !== 1) {
-          resetToIdle(true);
-          return;
-        }
+        function getPointIndexByClientX(clientX) {{
+          const dragLayer = plotDiv.querySelector(".nsewdrag");
+          const xaxis = plotDiv._fullLayout.xaxis;
+          const closeTrace = plotDiv.data && plotDiv.data[plotDiv.data.length - 1];
+          if (!dragLayer || !xaxis || !closeTrace || !closeTrace.x || !closeTrace.x.length) {{
+            return -1;
+          }}
+          const rect = dragLayer.getBoundingClientRect();
+          const relX = Math.max(0, Math.min(clientX - rect.left, rect.width));
+          const targetVal = xaxis.p2d(relX);
+          const targetTime = new Date(targetVal).getTime();
+          const xArr = closeTrace.x;
+          let closestIdx = 0;
+          let minDiff = Infinity;
+          for (let i = 0; i < xArr.length; i++) {{
+            const diff = Math.abs(new Date(xArr[i]).getTime() - targetTime);
+            if (diff < minDiff) {{
+              minDiff = diff;
+              closestIdx = i;
+            }}
+          }}
+          return closestIdx;
+        }}
 
-        const touch = e.touches[0];
-        latestX = touch.clientX;
-        latestY = touch.clientY;
+        function showHoverAtClientPos(clientX) {{
+          const pointIdx = getPointIndexByClientX(clientX);
+          if (pointIdx < 0) return;
+          // 只觸發最後一條「收盤價」曲線（包含收盤價與 TTM EPS），不顯示河流倍數
+          const closeCurveIdx = plotDiv.data.length - 1;
+          try {{
+            Plotly.Fx.hover(plotDiv, [{{ curveNumber: closeCurveIdx, pointNumber: pointIdx }}], "xy");
+          }} catch (err) {{}}
+        }}
 
-        if (state === "pending") {
-          const dx = latestX - startX;
-          const dy = latestY - startY;
-          const distance = Math.hypot(dx, dy);
-          // 僅在超過容許距離時才取消長按，確保一般上下滑動網頁不受影響
-          if (distance > MOVE_TOLERANCE) {
+        function clearHoverAll() {{
+          try {{
+            Plotly.Fx.unhover(plotDiv);
+          }} catch (err) {{}}
+          plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {{
+            el.remove();
+          }});
+        }}
+
+        function resetToIdle(shouldClear) {{
+          if (pressTimer) {{
+            clearTimeout(pressTimer);
+            pressTimer = null;
+          }}
+          state = "idle";
+          if (shouldClear) {{
+            clearHoverAll();
+            blockMouseUntil = Date.now() + 450;
+            setTimeout(clearHoverAll, 40);
+            setTimeout(clearHoverAll, 120);
+          }}
+        }}
+
+        plotDiv.addEventListener("touchstart", function (e) {{
+          if (!e.touches || e.touches.length !== 1) {{
+            resetToIdle(true);
+            return;
+          }}
+          const t = e.touches[0];
+          startX = latestX = t.clientX;
+          startY = latestY = t.clientY;
+          state = "pending";
+          if (pressTimer) clearTimeout(pressTimer);
+          pressTimer = setTimeout(function () {{
+            if (state === "pending") {{
+              state = "active";
+              showHoverAtClientPos(latestX);
+            }}
+          }}, LONG_PRESS_MS);
+        }}, {{ passive: true, capture: true }});
+
+        plotDiv.addEventListener("touchmove", function (e) {{
+          if (!e.touches || e.touches.length !== 1) {{
+            resetToIdle(true);
+            return;
+          }}
+          const t = e.touches[0];
+          latestX = t.clientX;
+          latestY = t.clientY;
+          if (state === "pending") {{
+            if (Math.hypot(latestX - startX, latestY - startY) > MOVE_TOLERANCE) {{
+              resetToIdle(false);
+            }}
+          }} else if (state === "active") {{
+            if (e.cancelable) e.preventDefault();
+            showHoverAtClientPos(latestX);
+          }}
+        }}, {{ passive: false, capture: true }});
+
+        function onTouchEnd(e) {{
+          if (state === "active") {{
+            if (e.cancelable) e.preventDefault();
+            resetToIdle(true);
+          }} else if (state === "pending") {{
             resetToIdle(false);
-          }
-        } else if (state === "active") {
-          // 長按拖曳期間：阻止網頁捲動，並即時更新日期、股價與 EPS
-          if (e.cancelable) e.preventDefault();
-          showHoverAtClientPos(latestX, latestY);
-        }
-      }, { passive: false, capture: true });
+            blockMouseUntil = Date.now() + 450;
+            clearHoverAll();
+          }} else {{
+            resetToIdle(false);
+          }}
+        }}
 
-      function onTouchEnd(e) {
-        if (state === "active") {
-          if (e.cancelable) e.preventDefault();
-          resetToIdle(true);
-        } else if (state === "pending") {
-          // 短按放開：取消計時，不顯示 EPS
-          resetToIdle(false);
-          blockMouseUntil = Date.now() + 450;
-          clearHoverAll();
-        } else {
-          resetToIdle(false);
-        }
-      }
+        plotDiv.addEventListener("touchend", onTouchEnd, {{ passive: false, capture: true }});
+        plotDiv.addEventListener("touchcancel", onTouchEnd, {{ passive: false, capture: true }});
+      }}
 
-      plotDiv.addEventListener("touchend", onTouchEnd, { passive: false, capture: true });
-      plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: false, capture: true });
-    }
-
-    initTouchController();
-  })();
-</script>
+      initTouchController();
+    }})();
+  </script>
+</body>
+</html>
 """
 
-components.html(chart_html + touch_script, height=540, scrolling=False)
+components.html(full_page_html, height=540, scrolling=False)
 
 # --------------------------- 財報明細與資料限制 ---------------------------
 
 with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
     show_df = df_eps_ttm[
-        ["date", "available_date", "quarter_key", "eps", "eps_ttm"]
+        ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
     ].copy()
     show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
     show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
     show_df.columns = [
+        "季度",
+        "單季EPS",
+        "近四季EPS",
         "財報期間截止日",
         "保守估計可取得日",
-        "季度",
-        "單季 EPS",
-        "近四季 EPS",
     ]
     st.dataframe(
         show_df.sort_values("財報期間截止日", ascending=False),
