@@ -169,31 +169,68 @@ def apply_smooth_eps(
 # --------------------------- 台股資料抓取 ---------------------------
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_tw_stock_name(stock_id: str, token: str = "") -> str:
-    """透過 FinMind 取得台股中文名稱（如 2330 -> 台積電），失敗時回傳空字串。"""
+def fetch_tw_stock_list() -> pd.DataFrame:
+    """取得台股清單（stock_id 與 stock_name），快取 24 小時供搜尋與顯示中文名稱。"""
     try:
         api = DataLoader()
-        if token.strip():
-            api.login_by_token(api_token=token.strip())
         df_info = api.taiwan_stock_info()
         if df_info is not None and not df_info.empty:
-            row = df_info.loc[df_info["stock_id"].astype(str) == str(stock_id)]
-            if not row.empty and "stock_name" in row.columns:
-                return str(row.iloc[0]["stock_name"]).strip()
+            cols = [c for c in ["stock_id", "stock_name"] if c in df_info.columns]
+            if len(cols) == 2:
+                return (
+                    df_info[cols]
+                    .astype(str)
+                    .drop_duplicates("stock_id", keep="first")
+                    .reset_index(drop=True)
+                )
     except Exception:
         pass
-    return ""
+    return pd.DataFrame(columns=["stock_id", "stock_name"])
+
+
+def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str, pd.DataFrame]:
+    """
+    解析使用者輸入的台股代號或中文關鍵字。
+    回傳：(stock_id, stock_name, matches_df)
+    """
+    kw = keyword.strip()
+    if not kw:
+        return "", "", pd.DataFrame()
+
+    # 若為純數字，直接視為股票代號
+    if kw.isdigit():
+        name = ""
+        if not df_info.empty:
+            row = df_info.loc[df_info["stock_id"] == kw]
+            if not row.empty:
+                name = str(row.iloc[0]["stock_name"]).strip()
+        return kw, name, pd.DataFrame()
+
+    # 若為中文/文字關鍵字，搜尋 stock_name
+    if df_info.empty:
+        return "", "", pd.DataFrame()
+
+    # 優先找完全相符
+    exact = df_info.loc[df_info["stock_name"].str.strip() == kw]
+    if not exact.empty:
+        return str(exact.iloc[0]["stock_id"]), str(exact.iloc[0]["stock_name"]), exact
+
+    # 再找包含關鍵字（最多取 20 筆）
+    matches = df_info.loc[
+        df_info["stock_name"].str.contains(kw, case=False, na=False)
+    ].head(20)
+    if len(matches) == 1:
+        return str(matches.iloc[0]["stock_id"]), str(matches.iloc[0]["stock_name"]), matches
+    return "", "", matches
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
+def fetch_tw_stock_raw(stock_id: str, years: int):
     """
     僅負責抓取成功資料並進行快取。
     若發生 API 錯誤或資料缺失則直接拋出例外，避免 Streamlit 將失敗結果快取 1 小時。
     """
     api = DataLoader()
-    if token.strip():
-        api.login_by_token(api_token=token.strip())
 
     today = date.today()
     price_start = (today - relativedelta(years=years)).strftime("%Y-%m-%d")
@@ -208,7 +245,7 @@ def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
     )
     if df_price is None or df_price.empty:
         raise ValueError(
-            f"找不到台股 {stock_id} 的股價資料，請確認代號或 FinMind API 權限。"
+            f"找不到台股 {stock_id} 的股價資料，請確認代號或稍後再試。"
         )
 
     if not {"date", "close"}.issubset(df_price.columns):
@@ -238,10 +275,10 @@ def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
     return df_price, df_eps
 
 
-def fetch_tw_stock(stock_id: str, years: int, token: str = ""):
+def fetch_tw_stock(stock_id: str, years: int):
     """包裝快取函式，統一捕捉錯誤，確保錯誤不會被快取。"""
     try:
-        df_price, df_eps = fetch_tw_stock_raw(stock_id, years, token)
+        df_price, df_eps = fetch_tw_stock_raw(stock_id, years)
         return df_price, df_eps, None
     except ValueError as exc:
         return None, None, str(exc)
@@ -255,17 +292,12 @@ with st.sidebar:
     st.header("⚙️ 查詢設定")
 
     with st.form("stock_query_form"):
-        symbol = st.text_input(
-            "台股代號",
+        keyword_input = st.text_input(
+            "台股搜尋",
             value="2330",
-            help="例如：2330（台積電）、2317（鴻海）、2454（聯發科）",
+            help="可輸入股票代號（如 2330、2308）或中文名稱（如 台積電、台達電）。",
         ).strip()
         years = st.slider("檢視年數", min_value=2, max_value=10, value=5)
-        api_token = st.text_input(
-            "FinMind Token（選填）",
-            type="password",
-            help="不填也可嘗試查詢；若遇到 API 次數或權限限制，可至 FinMind 申請 Token。",
-        )
         band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
         run_btn = st.form_submit_button(
             "產生河流圖",
@@ -273,39 +305,47 @@ with st.sidebar:
             use_container_width=True,
         )
 
-# 僅在送出表單時查詢，避免每次調整元件都重新呼叫 API。
+# 僅在送出表單時更新查詢條件，避免每次調整元件都重新呼叫 API。
 if run_btn:
     st.session_state["query"] = {
-        "symbol": symbol,
+        "keyword": keyword_input,
         "years": years,
-        "api_token": api_token,
         "band_count": band_count,
     }
 
 query = st.session_state.get("query")
 
 if not query:
-    st.info("請在左側輸入台股代號及查詢條件，再按「產生河流圖」。")
+    st.info("請在左側「台股搜尋」輸入代號或中文名稱，再按「產生河流圖」。")
     st.stop()
 
-symbol = query["symbol"]
+keyword = query["keyword"]
 years = query["years"]
 band_count = query["band_count"]
-api_token = query["api_token"]
+
+if not keyword:
+    st.warning("請輸入台股代號或中文名稱。")
+    st.stop()
+
+df_stock_list = fetch_tw_stock_list()
+symbol, stock_name, matches = resolve_stock_query(keyword, df_stock_list)
 
 if not symbol:
-    st.warning("請輸入台股代號。")
-    st.stop()
-
-if not symbol.isdigit():
-    st.error("台股代號請輸入數字，例如 2330。")
-    st.stop()
-
-with st.spinner(f"正在抓取台股 {symbol} 的股價與財報資料..."):
-    df_price, df_eps, err = fetch_tw_stock(symbol, years, api_token)
-    stock_name = fetch_tw_stock_name(symbol, api_token)
+    if matches.empty:
+        st.error(f"找不到符合「{keyword}」的台股，請確認代號或中文關鍵字。")
+        st.stop()
+    # 多筆符合時提供選單讓使用者挑選
+    options = [f"{r.stock_id} {r.stock_name}" for r in matches.itertuples()]
+    selected = st.selectbox(
+        f"找到多筆符合「{keyword}」的股票，請選擇要檢視的標的：",
+        options,
+    )
+    symbol, stock_name = selected.split(" ", 1)
 
 display_title = f"{symbol} {stock_name}".strip()
+
+with st.spinner(f"正在抓取 {display_title} 的股價與財報資料..."):
+    df_price, df_eps, err = fetch_tw_stock(symbol, years)
 
 if err:
     st.error(err)
@@ -522,7 +562,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 2. 移除 Y 軸「股價（元）」標題，並保留足夠空間避免數字被切掉
+# 2. 移除 Y 軸「股價（元）」標題，並縮小左側內縮留白（適合 iPhone 16 Pro 窄螢幕）
 fig.update_layout(
     title=None,
     xaxis_title="",
@@ -536,12 +576,12 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=42, r=10, t=20, b=80),
+    margin=dict(l=34, r=4, t=18, b=80),
     height=520,
 )
-# 鎖定 X/Y 軸縮放，並自動預留 Y 軸標籤空間
+# 鎖定 X/Y 軸縮放，並貼齊左側減少留白
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
-fig.update_yaxes(fixedrange=True, automargin=True)
+fig.update_yaxes(fixedrange=True, automargin=False, ticklabelstandoff=4)
 
 # 3. 使用 components.html 注入觸控狀態機（只針對收盤價曲線觸發提示框）
 chart_config = {
