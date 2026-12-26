@@ -25,9 +25,8 @@ st.caption("以台股歷史收盤價及 FinMind 財報 EPS 計算 TTM 本益比�
 # --------------------------- 共用資料處理 ---------------------------
 
 def _to_numeric(series: pd.Series) -> pd.Series:
-    """將 API 欄位安全轉為數值，並處理千分位逗號。"""
-    cleaned = series.astype("string").str.replace(",", "", regex=False).str.strip()
-    return pd.to_numeric(cleaned, errors="coerce")
+    """將 API 欄位安全轉為數值。"""
+    return pd.to_numeric(series, errors="coerce")
 
 
 def _quarter_end_to_available_date(period_end: pd.Timestamp) -> pd.Timestamp:
@@ -63,9 +62,7 @@ def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
     if not required.issubset(df_fin.columns):
         return pd.DataFrame()
 
-    eps = df_fin.loc[
-        df_fin["type"].astype("string").str.strip().str.upper().eq("EPS")
-    ].copy()
+    eps = df_fin.loc[df_fin["type"].astype(str).str.upper().eq("EPS")].copy()
     if eps.empty:
         return pd.DataFrame()
 
@@ -113,33 +110,29 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
 
 
 def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
-    """依據選擇的週期（日 / 周 / 年）轉換資料，保留實際交易日。"""
+    """依據選擇的週期（日 / 周 / 年）轉換繪圖資料。"""
     if freq_label == "日":
         return df.copy()
 
     rule = "W-FRI" if freq_label == "周" else "YE"
-    indexed = df.set_index("date").sort_index()
-
     try:
-        resampled = indexed.resample(rule).agg(
-            date=("date", "last"),
-            Close=("Close", "last"),
-            eps_ttm=("eps_ttm", "last"),
+        resampled = (
+            df.set_index("date")
+            .resample(rule)
+            .agg({"Close": "last", "eps_ttm": "last"})
+            .dropna(subset=["Close", "eps_ttm"])
+            .reset_index()
         )
-    except (ValueError, KeyError):
-        # 相容不支援 YE 的舊版 pandas。
-        resampled = indexed.resample("Y").agg(
-            date=("date", "last"),
-            Close=("Close", "last"),
-            eps_ttm=("eps_ttm", "last"),
+    except ValueError:
+        # 相容舊版 pandas (< 2.2) 使用 "Y"
+        resampled = (
+            df.set_index("date")
+            .resample("Y")
+            .agg({"Close": "last", "eps_ttm": "last"})
+            .dropna(subset=["Close", "eps_ttm"])
+            .reset_index()
         )
-
-    return (
-        resampled.dropna(subset=["date", "Close", "eps_ttm"])
-        .reset_index(drop=True)
-        .sort_values("date")
-        .reset_index(drop=True)
-    )
+    return resampled
 
 
 def apply_smooth_eps(
@@ -162,6 +155,7 @@ def apply_smooth_eps(
         .sort_index()
         .interpolate(method="time")
         .ffill()
+        .bfill()
         .reindex(result["date"])
     )
     result["eps_ttm_plot"] = eps_interp.values
@@ -204,13 +198,10 @@ def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
     df_price["Close"] = _to_numeric(df_price.pop("close"))
     df_price = (
         df_price.dropna(subset=["date", "Close"])
-        .loc[lambda x: np.isfinite(x["Close"]) & (x["Close"] > 0)]
         .drop_duplicates("date", keep="last")
         .sort_values("date")
         .reset_index(drop=True)
     )
-    if df_price.empty:
-        raise ValueError(f"台股 {stock_id} 沒有有效的正收盤價資料。")
 
     df_fin = api.taiwan_stock_financial_statement(
         stock_id=stock_id,
@@ -285,8 +276,8 @@ if not symbol:
     st.warning("請輸入台股代號。")
     st.stop()
 
-if not symbol.isdigit() or not (4 <= len(symbol) <= 6):
-    st.error("請輸入有效的台股數字代號（通常為 4～6 碼），例如 2330。")
+if not symbol.isdigit():
+    st.error("台股代號請輸入數字，例如 2330。")
     st.stop()
 
 with st.spinner(f"正在抓取台股 {symbol} 的股價與財報資料..."):
@@ -320,379 +311,3 @@ df = pd.merge_asof(
 
 if df.empty:
     st.error("股價與已可取得的財報資料無法對齊，請增加檢視年數或稍後再試。")
-    st.stop()
-
-df["pe"] = np.where(
-    (df["eps_ttm"] > 0) & (df["Close"] > 0),
-    df["Close"] / df["eps_ttm"],
-    np.nan,
-)
-
-# 120 倍僅作歷史分布統計的極端值排除門檻，不刪除原始 PE。
-valid_pe = df.loc[
-    df["pe"].notna() & (df["pe"] > 0) & (df["pe"] < 120), "pe"
-]
-
-if valid_pe.empty:
-    st.warning("檢視期間內沒有可用的正本益比資料，可能是 EPS 長期為負或 PE 過高。")
-    st.stop()
-
-latest = df.iloc[-1]
-curr_price = float(latest["Close"])
-curr_eps = float(latest["eps_ttm"])
-curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
-median_pe = float(np.median(valid_pe))
-pe_percentile = (
-    float((valid_pe <= curr_pe).mean() * 100)
-    if np.isfinite(curr_pe) and 0 < curr_pe < 120
-    else np.nan
-)
-
-# --------------------------- 指標卡片 ---------------------------
-
-col1, col2, col3, col4, col5 = st.columns(5)
-col1.metric("最新收盤價", f"{curr_price:,.2f} 元")
-col2.metric("近四季 EPS（TTM）", f"{curr_eps:.2f} 元")
-
-if curr_eps < 0:
-    pe_label = "虧損"
-elif curr_eps == 0:
-    pe_label = "EPS = 0"
-elif np.isfinite(curr_pe):
-    pe_label = f"{curr_pe:.1f}x"
-else:
-    pe_label = "無法計算"
-
-col3.metric("最新本益比（PE）", pe_label)
-col4.metric("期間中位數 PE", f"{median_pe:.1f}x")
-col5.metric(
-    "目前 PE 歷史百分位",
-    f"{pe_percentile:.1f}%" if np.isfinite(pe_percentile) else "N/A",
-)
-
-st.caption(
-    "歷史百分位僅以正 PE 且低於 120 倍的交易日計算；"
-    "最新 PE 若不在 0～120 倍範圍內仍會如實顯示，但歷史百分位會標示 N/A。"
-)
-
-# --------------------------- 圖表顯示控制列 ---------------------------
-
-ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.1, 1.3, 1.5, 2.1])
-
-with ctrl_col1:
-    freq_label = st.radio(
-        "圖表顯示週期",
-        ["日", "周", "年"],
-        index=0,
-        horizontal=True,
-    )
-
-with ctrl_col2:
-    smooth_mode = st.radio(
-        "河流線條樣式",
-        ["平滑曲線", "階梯狀"],
-        index=0,
-        horizontal=True,
-        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
-    )
-
-with ctrl_col3:
-    multiple_mode = st.radio(
-        "河流倍數模式",
-        ["自訂倍數", "依歷史分位數"],
-        index=0,
-        horizontal=True,
-    )
-
-default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
-
-with ctrl_col4:
-    if multiple_mode == "自訂倍數":
-        custom_input = st.text_input(
-            "自訂河流倍數（逗號分隔）",
-            value="10, 14, 18, 22, 26, 30",
-            help="輸入正數倍數，會自動由小到大排序繪製。",
-        )
-        try:
-            parsed_values = []
-            for item in custom_input.split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                value = float(item)
-                if np.isfinite(value) and value > 0:
-                    parsed_values.append(value)
-
-            parsed = sorted(set(parsed_values))
-            if len(parsed) >= 2:
-                multiples = np.asarray(parsed, dtype=float)
-            else:
-                st.warning("請至少輸入 2 個不同的有限正數倍數，已暫用預設值。")
-                multiples = np.asarray(default_multiples, dtype=float)
-        except ValueError:
-            st.error("格式錯誤，請用逗號分隔數字（例如：10, 14, 18, 22, 26, 30）。")
-            multiples = np.asarray(default_multiples, dtype=float)
-    else:
-        percentiles = (
-            [10, 30, 50, 70, 90]
-            if band_count == 5
-            else [10, 26, 42, 58, 74, 90]
-        )
-        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
-        st.caption(
-            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
-        )
-
-plot_df = resample_plot_data(df, freq_label)
-
-if plot_df.empty:
-    st.warning("切換後的週期無可用資料，請調整檢視年數或週期。")
-    st.stop()
-
-is_smooth = smooth_mode == "平滑曲線"
-if is_smooth:
-    plot_df = apply_smooth_eps(plot_df, df_eps_ttm)
-else:
-    plot_df = plot_df.copy()
-    plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
-
-# --------------------------- 河流圖 ---------------------------
-
-fig = go.Figure()
-colors = [
-    "rgba(46, 204, 113, 0.28)",
-    "rgba(52, 152, 219, 0.25)",
-    "rgba(241, 196, 15, 0.25)",
-    "rgba(230, 126, 34, 0.25)",
-    "rgba(231, 76, 60, 0.28)",
-]
-
-# EPS <= 0 的期間不繪製本益比河流，避免負值河流造成誤讀。
-positive_eps = plot_df["eps_ttm_plot"] > 0
-
-for i, multiple in enumerate(multiples):
-    band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
-    fig.add_trace(
-        go.Scatter(
-            x=plot_df["date"],
-            y=band_y,
-            mode="lines",
-            line=dict(
-                width=1,
-                dash="dot",
-                shape="spline" if is_smooth else "linear",
-                smoothing=0.6 if is_smooth else 0,
-            ),
-            name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
-            fill="tonexty" if i > 0 else None,
-            fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
-            connectgaps=False,
-            hovertemplate=f"{multiple:g}x：%{{y:.2f}} 元<extra></extra>",
-        )
-    )
-
-fig.add_trace(
-    go.Scatter(
-        x=plot_df["date"],
-        y=plot_df["Close"],
-        mode="lines+markers" if freq_label == "年" else "lines",
-        name="收盤價",
-        line=dict(color="#111111", width=2.2),
-        customdata=plot_df["eps_ttm_plot"].to_numpy(),
-        hovertemplate="收盤價：%{y:.2f} 元<br>TTM EPS：%{customdata:.2f} 元<extra></extra>",
-    )
-)
-
-# 1. 將標題獨立移到圖表外部，避免與 Plotly 畫布內的元件重疊
-st.subheader(f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）")
-
-# 2. 調整 Plotly 版面：停用拖曳縮放（dragmode=False），讓手機點擊直接顯示日期與 EPS
-fig.update_layout(
-    title=None,
-    xaxis_title="",
-    yaxis_title="股價（元）",
-    hovermode="x unified",
-    dragmode=False,
-    legend=dict(
-        orientation="h",
-        yanchor="top",
-        y=-0.18,
-        xanchor="center",
-        x=0.5,
-    ),
-    margin=dict(l=10, r=10, t=20, b=80),
-    height=520,
-)
-# 鎖定 X/Y 軸縮放，避免手機滑動或點擊時誤觸放大縮小
-fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
-fig.update_yaxes(fixedrange=True)
-
-# 3. 使用 components.html 注入觸控事件，實現手機「長按/滑動顯示、放開隱藏」
-chart_config = {
-    "displayModeBar": "hover",
-    "displaylogo": False,
-    "scrollZoom": False,
-    "doubleClick": False,
-    "responsive": True,
-    "modeBarButtonsToRemove": [
-        "zoom2d",
-        "pan2d",
-        "zoomIn2d",
-        "zoomOut2d",
-        "lasso2d",
-        "select2d",
-        "autoScale2d",
-    ],
-}
-
-chart_html = fig.to_html(
-    full_html=False,
-    include_plotlyjs="cdn",
-    config=chart_config,
-    div_id="pe-river-chart",
-)
-
-touch_script = """
-<style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    background: transparent;
-  }
-  #pe-river-chart {
-    width: 100% !important;
-    height: 520px !important;
-    -webkit-user-select: none;
-    user-select: none;
-    -webkit-touch-callout: none;
-  }
-</style>
-<script>
-  (function () {
-    function initTouchControl() {
-      const plotDiv = document.getElementById("pe-river-chart");
-      if (!plotDiv || !plotDiv._fullLayout) {
-        // 等待 Plotly 圖表完全渲染完畢
-        setTimeout(initTouchControl, 100);
-        return;
-      }
-
-      function getDragLayer() {
-        return plotDiv.querySelector(".nsewdrag") || plotDiv;
-      }
-
-      function triggerHoverAtTouch(touch) {
-        const dragLayer = getDragLayer();
-        const rect = dragLayer.getBoundingClientRect();
-        // 避免超出繪圖區邊界
-        const clientX = Math.max(rect.left + 1, Math.min(touch.clientX, rect.right - 1));
-        const clientY = Math.max(rect.top + 1, Math.min(touch.clientY, rect.bottom - 1));
-
-        dragLayer.dispatchEvent(new MouseEvent("mousemove", {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          clientX: clientX,
-          clientY: clientY,
-        }));
-      }
-
-      function clearHover() {
-        try {
-          if (window.Plotly && Plotly.Fx) {
-            Plotly.Fx.unhover(plotDiv);
-          }
-        } catch (err) {}
-
-        const dragLayer = getDragLayer();
-        dragLayer.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, cancelable: true }));
-        dragLayer.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true, cancelable: true }));
-
-        // 保險機制：直接隱藏 x unified 殘留的提示框與參考線
-        plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {
-          el.remove();
-        });
-      }
-
-      let pressTimer = null;
-      let isHolding = false;
-
-      plotDiv.addEventListener("touchstart", function (e) {
-        if (!e.touches || e.touches.length !== 1) return;
-        const touch = e.touches[0];
-
-        pressTimer = setTimeout(function () {
-          isHolding = true;
-          triggerHoverAtTouch(touch);
-        }, 180);
-      }, { passive: true });
-
-      plotDiv.addEventListener("touchmove", function (e) {
-        if (!e.touches || e.touches.length !== 1) return;
-        if (isHolding) {
-          e.preventDefault();
-          triggerHoverAtTouch(e.touches[0]);
-        } else {
-          // 還沒進入長按就滑動，視為使用者想上下滑動網頁
-          clearTimeout(pressTimer);
-        }
-      }, { passive: false });
-
-      function onTouchEnd(e) {
-        clearTimeout(pressTimer);
-        if (isHolding) {
-          // 關鍵：阻止手機瀏覽器在 touchend 後補發合成 mousemove/click，避免放開後才又顯示
-          if (e.cancelable) e.preventDefault();
-          isHolding = false;
-          clearHover();
-          // 再清一次，確保動畫或非同步繪製不會把提示框留著
-          setTimeout(clearHover, 30);
-        }
-      }
-
-      plotDiv.addEventListener("touchend", onTouchEnd, { passive: false });
-      plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: false });
-    }
-
-    initTouchControl();
-  })();
-</script>
-"""
-components.html(chart_html + touch_script, height=540, scrolling=False)
-# --------------------------- 財報明細與資料限制 ---------------------------
-
-with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
-    show_df = df_eps_ttm[
-        ["date", "available_date", "quarter_key", "eps", "eps_ttm"]
-    ].copy()
-    show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-    show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-    show_df.columns = [
-        "財報期間截止日",
-        "保守估計可取得日",
-        "季度",
-        "單季 EPS",
-        "近四季 EPS（TTM）",
-    ]
-    st.dataframe(
-        show_df.sort_values("財報期間截止日", ascending=False),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-with st.expander("ℹ️ 計算方式與資料注意事項"):
-    st.markdown(
-        """
-        - 股價使用 FinMind 台股日資料的收盤價。
-        - 週期切換：周線以每週五收盤價為基準，年線以每年底收盤價為基準。
-        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢（含輕微前視平滑）；若需嚴謹回測當時估值，請切換至「階梯狀」。
-        - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
-        - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
-        - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
-        - 缺少季度或 EPS 非數值時，不會硬湊進 TTM。
-        - 本益比只適用於正 EPS；虧損期間不繪製河流。
-        - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
-        - 股票分割、減資、除權息及財報重編可能影響歷史價格與 EPS 的可比性，使用前仍應核對公司重大事件。
-        """
-    )
