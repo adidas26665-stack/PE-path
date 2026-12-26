@@ -558,73 +558,95 @@ touch_script = """
 </style>
 <script>
   (function () {
-    const plotDiv = document.getElementById("pe-river-chart");
-    if (!plotDiv) return;
-
-    function triggerHoverAtTouch(touch) {
-      const rect = plotDiv.getBoundingClientRect();
-      const x = touch.clientX - rect.left;
-      const y = touch.clientY - rect.top;
-
-      // 產生合成的 mousemove 事件給 Plotly，觸發統一提示框
-      const moveEvent = new MouseEvent("mousemove", {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-      });
-      const target = document.elementFromPoint(touch.clientX, touch.clientY) || plotDiv;
-      target.dispatchEvent(moveEvent);
-    }
-
-    function clearHover() {
-      if (window.Plotly && Plotly.Fx) {
-        Plotly.Fx.unhover(plotDiv);
+    function initTouchControl() {
+      const plotDiv = document.getElementById("pe-river-chart");
+      if (!plotDiv || !plotDiv._fullLayout) {
+        // 等待 Plotly 圖表完全渲染完畢
+        setTimeout(initTouchControl, 100);
+        return;
       }
-      // 同步觸發 mouseout 確保統一提示框完全關閉
-      plotDiv.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
-    }
 
-    let pressTimer = null;
-    let isHolding = false;
+      function getDragLayer() {
+        return plotDiv.querySelector(".nsewdrag") || plotDiv;
+      }
 
-    plotDiv.addEventListener("touchstart", function (e) {
-      if (!e.touches || e.touches.length !== 1) return;
-      const touch = e.touches[0];
-      // 長按 150ms 啟動查詢（避免單純滑動網頁時誤觸）
-      pressTimer = setTimeout(function () {
-        isHolding = true;
-        triggerHoverAtTouch(touch);
-      }, 150);
-    }, { passive: true });
+      function triggerHoverAtTouch(touch) {
+        const dragLayer = getDragLayer();
+        const rect = dragLayer.getBoundingClientRect();
+        // 避免超出繪圖區邊界
+        const clientX = Math.max(rect.left + 1, Math.min(touch.clientX, rect.right - 1));
+        const clientY = Math.max(rect.top + 1, Math.min(touch.clientY, rect.bottom - 1));
 
-    plotDiv.addEventListener("touchmove", function (e) {
-      if (!e.touches || e.touches.length !== 1) return;
-      if (isHolding) {
-        // 長按狀態下左右滑動，防止整個網頁跟著捲動
-        e.preventDefault();
-        triggerHoverAtTouch(e.touches[0]);
-      } else {
-        // 還沒進入長按就移動，代表使用者想滑動網頁，取消計時
+        dragLayer.dispatchEvent(new MouseEvent("mousemove", {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: clientX,
+          clientY: clientY,
+        }));
+      }
+
+      function clearHover() {
+        try {
+          if (window.Plotly && Plotly.Fx) {
+            Plotly.Fx.unhover(plotDiv);
+          }
+        } catch (err) {}
+
+        const dragLayer = getDragLayer();
+        dragLayer.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, cancelable: true }));
+        dragLayer.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true, cancelable: true }));
+
+        // 保險機制：直接隱藏 x unified 殘留的提示框與參考線
+        plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {
+          el.remove();
+        });
+      }
+
+      let pressTimer = null;
+      let isHolding = false;
+
+      plotDiv.addEventListener("touchstart", function (e) {
+        if (!e.touches || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+
+        pressTimer = setTimeout(function () {
+          isHolding = true;
+          triggerHoverAtTouch(touch);
+        }, 180);
+      }, { passive: true });
+
+      plotDiv.addEventListener("touchmove", function (e) {
+        if (!e.touches || e.touches.length !== 1) return;
+        if (isHolding) {
+          e.preventDefault();
+          triggerHoverAtTouch(e.touches[0]);
+        } else {
+          // 還沒進入長按就滑動，視為使用者想上下滑動網頁
+          clearTimeout(pressTimer);
+        }
+      }, { passive: false });
+
+      function onTouchEnd(e) {
         clearTimeout(pressTimer);
+        if (isHolding) {
+          // 關鍵：阻止手機瀏覽器在 touchend 後補發合成 mousemove/click，避免放開後才又顯示
+          if (e.cancelable) e.preventDefault();
+          isHolding = false;
+          clearHover();
+          // 再清一次，確保動畫或非同步繪製不會把提示框留著
+          setTimeout(clearHover, 30);
+        }
       }
-    }, { passive: false });
 
-    function onTouchEnd() {
-      clearTimeout(pressTimer);
-      if (isHolding) {
-        isHolding = false;
-        clearHover();
-      }
+      plotDiv.addEventListener("touchend", onTouchEnd, { passive: false });
+      plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: false });
     }
 
-    plotDiv.addEventListener("touchend", onTouchEnd, { passive: true });
-    plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    initTouchControl();
   })();
 </script>
 """
-
 components.html(chart_html + touch_script, height=540, scrolling=False)
 # --------------------------- 財報明細與資料限制 ---------------------------
 
