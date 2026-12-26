@@ -25,8 +25,9 @@ st.caption("以台股歷史收盤價及 FinMind 財報 EPS 計算 TTM 本益比�
 # --------------------------- 共用資料處理 ---------------------------
 
 def _to_numeric(series: pd.Series) -> pd.Series:
-    """將 API 欄位安全轉為數值。"""
-    return pd.to_numeric(series, errors="coerce")
+    """將 API 欄位安全轉為數值，並處理千分位逗號。"""
+    cleaned = series.astype("string").str.replace(",", "", regex=False).str.strip()
+    return pd.to_numeric(cleaned, errors="coerce")
 
 
 def _quarter_end_to_available_date(period_end: pd.Timestamp) -> pd.Timestamp:
@@ -62,7 +63,9 @@ def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
     if not required.issubset(df_fin.columns):
         return pd.DataFrame()
 
-    eps = df_fin.loc[df_fin["type"].astype(str).str.upper().eq("EPS")].copy()
+    eps = df_fin.loc[
+        df_fin["type"].astype("string").str.strip().str.upper().eq("EPS")
+    ].copy()
     if eps.empty:
         return pd.DataFrame()
 
@@ -110,29 +113,33 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
 
 
 def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
-    """依據選擇的週期（日 / 周 / 年）轉換繪圖資料。"""
+    """依據選擇的週期（日 / 周 / 年）轉換資料，保留實際交易日。"""
     if freq_label == "日":
         return df.copy()
 
     rule = "W-FRI" if freq_label == "周" else "YE"
+    indexed = df.set_index("date").sort_index()
+
     try:
-        resampled = (
-            df.set_index("date")
-            .resample(rule)
-            .agg({"Close": "last", "eps_ttm": "last"})
-            .dropna(subset=["Close", "eps_ttm"])
-            .reset_index()
+        resampled = indexed.resample(rule).agg(
+            date=("date", "last"),
+            Close=("Close", "last"),
+            eps_ttm=("eps_ttm", "last"),
         )
-    except ValueError:
-        # 相容舊版 pandas (< 2.2) 使用 "Y"
-        resampled = (
-            df.set_index("date")
-            .resample("Y")
-            .agg({"Close": "last", "eps_ttm": "last"})
-            .dropna(subset=["Close", "eps_ttm"])
-            .reset_index()
+    except (ValueError, KeyError):
+        # 相容不支援 YE 的舊版 pandas。
+        resampled = indexed.resample("Y").agg(
+            date=("date", "last"),
+            Close=("Close", "last"),
+            eps_ttm=("eps_ttm", "last"),
         )
-    return resampled
+
+    return (
+        resampled.dropna(subset=["date", "Close", "eps_ttm"])
+        .reset_index(drop=True)
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
 
 
 def apply_smooth_eps(
@@ -155,7 +162,6 @@ def apply_smooth_eps(
         .sort_index()
         .interpolate(method="time")
         .ffill()
-        .bfill()
         .reindex(result["date"])
     )
     result["eps_ttm_plot"] = eps_interp.values
@@ -198,10 +204,13 @@ def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
     df_price["Close"] = _to_numeric(df_price.pop("close"))
     df_price = (
         df_price.dropna(subset=["date", "Close"])
+        .loc[lambda x: np.isfinite(x["Close"]) & (x["Close"] > 0)]
         .drop_duplicates("date", keep="last")
         .sort_values("date")
         .reset_index(drop=True)
     )
+    if df_price.empty:
+        raise ValueError(f"台股 {stock_id} 沒有有效的正收盤價資料。")
 
     df_fin = api.taiwan_stock_financial_statement(
         stock_id=stock_id,
@@ -276,8 +285,8 @@ if not symbol:
     st.warning("請輸入台股代號。")
     st.stop()
 
-if not symbol.isdigit():
-    st.error("台股代號請輸入數字，例如 2330。")
+if not symbol.isdigit() or not (4 <= len(symbol) <= 6):
+    st.error("請輸入有效的台股數字代號（通常為 4～6 碼），例如 2330。")
     st.stop()
 
 with st.spinner(f"正在抓取台股 {symbol} 的股價與財報資料..."):
@@ -335,7 +344,7 @@ curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
 median_pe = float(np.median(valid_pe))
 pe_percentile = (
     float((valid_pe <= curr_pe).mean() * 100)
-    if np.isfinite(curr_pe)
+    if np.isfinite(curr_pe) and 0 < curr_pe < 120
     else np.nan
 )
 
@@ -363,7 +372,7 @@ col5.metric(
 
 st.caption(
     "歷史百分位僅以正 PE 且低於 120 倍的交易日計算；"
-    "最新 PE 若高於 120 倍仍會如實顯示，但不納入河流倍數統計。"
+    "最新 PE 若不在 0～120 倍範圍內仍會如實顯示，但歷史百分位會標示 N/A。"
 )
 
 # --------------------------- 圖表顯示控制列 ---------------------------
@@ -405,21 +414,24 @@ with ctrl_col4:
             help="輸入正數倍數，會自動由小到大排序繪製。",
         )
         try:
-            parsed = sorted(
-                {
-                    float(x.strip())
-                    for x in custom_input.split(",")
-                    if x.strip() and float(x.strip()) > 0
-                }
-            )
+            parsed_values = []
+            for item in custom_input.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                value = float(item)
+                if np.isfinite(value) and value > 0:
+                    parsed_values.append(value)
+
+            parsed = sorted(set(parsed_values))
             if len(parsed) >= 2:
-                multiples = np.array(parsed, dtype=float)
+                multiples = np.asarray(parsed, dtype=float)
             else:
-                st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
-                multiples = np.array(default_multiples, dtype=float)
+                st.warning("請至少輸入 2 個不同的有限正數倍數，已暫用預設值。")
+                multiples = np.asarray(default_multiples, dtype=float)
         except ValueError:
             st.error("格式錯誤，請用逗號分隔數字（例如：10, 14, 18, 22, 26, 30）。")
-            multiples = np.array(default_multiples, dtype=float)
+            multiples = np.asarray(default_multiples, dtype=float)
     else:
         percentiles = (
             [10, 30, 50, 70, 90]
@@ -486,7 +498,7 @@ fig.add_trace(
         mode="lines+markers" if freq_label == "年" else "lines",
         name="收盤價",
         line=dict(color="#111111", width=2.2),
-        customdata=plot_df["eps_ttm"].to_numpy(),
+        customdata=plot_df["eps_ttm_plot"].to_numpy(),
         hovertemplate="收盤價：%{y:.2f} 元<br>TTM EPS：%{customdata:.2f} 元<extra></extra>",
     )
 )
