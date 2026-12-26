@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 from FinMind.data import DataLoader
 
 
@@ -514,27 +515,117 @@ fig.update_layout(
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
 fig.update_yaxes(fixedrange=True)
 
-# 3. 隱藏手機上容易遮擋畫面的常駐工具列，並關閉滾輪/雙擊縮放
-st.plotly_chart(
-    fig,
-    use_container_width=True,
-    config={
-        "displayModeBar": "hover",
-        "displaylogo": False,
-        "scrollZoom": False,
-        "doubleClick": False,
-        "modeBarButtonsToRemove": [
-            "zoom2d",
-            "pan2d",
-            "zoomIn2d",
-            "zoomOut2d",
-            "lasso2d",
-            "select2d",
-            "autoScale2d",
-        ],
-    },
+# 3. 使用 components.html 注入觸控事件，實現手機「長按/滑動顯示、放開隱藏」
+chart_config = {
+    "displayModeBar": "hover",
+    "displaylogo": False,
+    "scrollZoom": False,
+    "doubleClick": False,
+    "responsive": True,
+    "modeBarButtonsToRemove": [
+        "zoom2d",
+        "pan2d",
+        "zoomIn2d",
+        "zoomOut2d",
+        "lasso2d",
+        "select2d",
+        "autoScale2d",
+    ],
+}
+
+chart_html = fig.to_html(
+    full_html=False,
+    include_plotlyjs="cdn",
+    config=chart_config,
+    div_id="pe-river-chart",
 )
 
+touch_script = """
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+  }
+  #pe-river-chart {
+    width: 100% !important;
+    height: 520px !important;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+</style>
+<script>
+  (function () {
+    const plotDiv = document.getElementById("pe-river-chart");
+    if (!plotDiv) return;
+
+    function triggerHoverAtTouch(touch) {
+      const rect = plotDiv.getBoundingClientRect();
+      const x = touch.clientX - rect.left;
+      const y = touch.clientY - rect.top;
+
+      // 產生合成的 mousemove 事件給 Plotly，觸發統一提示框
+      const moveEvent = new MouseEvent("mousemove", {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: touch.clientX,
+        clientY: touch.clientY,
+      });
+      const target = document.elementFromPoint(touch.clientX, touch.clientY) || plotDiv;
+      target.dispatchEvent(moveEvent);
+    }
+
+    function clearHover() {
+      if (window.Plotly && Plotly.Fx) {
+        Plotly.Fx.unhover(plotDiv);
+      }
+      // 同步觸發 mouseout 確保統一提示框完全關閉
+      plotDiv.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    }
+
+    let pressTimer = null;
+    let isHolding = false;
+
+    plotDiv.addEventListener("touchstart", function (e) {
+      if (!e.touches || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      // 長按 150ms 啟動查詢（避免單純滑動網頁時誤觸）
+      pressTimer = setTimeout(function () {
+        isHolding = true;
+        triggerHoverAtTouch(touch);
+      }, 150);
+    }, { passive: true });
+
+    plotDiv.addEventListener("touchmove", function (e) {
+      if (!e.touches || e.touches.length !== 1) return;
+      if (isHolding) {
+        // 長按狀態下左右滑動，防止整個網頁跟著捲動
+        e.preventDefault();
+        triggerHoverAtTouch(e.touches[0]);
+      } else {
+        // 還沒進入長按就移動，代表使用者想滑動網頁，取消計時
+        clearTimeout(pressTimer);
+      }
+    }, { passive: false });
+
+    function onTouchEnd() {
+      clearTimeout(pressTimer);
+      if (isHolding) {
+        isHolding = false;
+        clearHover();
+      }
+    }
+
+    plotDiv.addEventListener("touchend", onTouchEnd, { passive: true });
+    plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  })();
+</script>
+"""
+
+components.html(chart_html + touch_script, height=540, scrolling=False)
 # --------------------------- 財報明細與資料限制 ---------------------------
 
 with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
