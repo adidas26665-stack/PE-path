@@ -134,6 +134,33 @@ def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
     return resampled
 
 
+def apply_smooth_eps(
+    plot_df: pd.DataFrame,
+    df_eps_ttm: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    將季 EPS（TTM）依照時間做線性內插，消除階梯狀跳動。
+    註：內插會提前反映下一季 EPS 變化，僅供視覺趨勢參考。
+    """
+    result = plot_df.copy()
+    eps_series = (
+        df_eps_ttm.drop_duplicates("available_date", keep="last")
+        .set_index("available_date")["eps_ttm"]
+        .sort_index()
+    )
+    all_dates = pd.Index(result["date"]).union(eps_series.index)
+    eps_interp = (
+        eps_series.reindex(all_dates)
+        .sort_index()
+        .interpolate(method="time")
+        .ffill()
+        .bfill()
+        .reindex(result["date"])
+    )
+    result["eps_ttm_plot"] = eps_interp.values
+    return result
+
+
 # --------------------------- 台股資料抓取 ---------------------------
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -340,7 +367,7 @@ st.caption(
 
 # --------------------------- 圖表顯示控制列 ---------------------------
 
-ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.2, 1.4, 2.4])
+ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.1, 1.3, 1.5, 2.1])
 
 with ctrl_col1:
     freq_label = st.radio(
@@ -351,6 +378,15 @@ with ctrl_col1:
     )
 
 with ctrl_col2:
+    smooth_mode = st.radio(
+        "河流線條樣式",
+        ["平滑曲線", "階梯狀"],
+        index=0,
+        horizontal=True,
+        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
+    )
+
+with ctrl_col3:
     multiple_mode = st.radio(
         "河流倍數模式",
         ["自訂倍數", "依歷史分位數"],
@@ -360,7 +396,7 @@ with ctrl_col2:
 
 default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
 
-with ctrl_col3:
+with ctrl_col4:
     if multiple_mode == "自訂倍數":
         custom_input = st.text_input(
             "自訂河流倍數（逗號分隔）",
@@ -400,6 +436,13 @@ if plot_df.empty:
     st.warning("切換後的週期無可用資料，請調整檢視年數或週期。")
     st.stop()
 
+is_smooth = smooth_mode == "平滑曲線"
+if is_smooth:
+    plot_df = apply_smooth_eps(plot_df, df_eps_ttm)
+else:
+    plot_df = plot_df.copy()
+    plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
+
 # --------------------------- 河流圖 ---------------------------
 
 fig = go.Figure()
@@ -412,21 +455,26 @@ colors = [
 ]
 
 # EPS <= 0 的期間不繪製本益比河流，避免負值河流造成誤讀。
-positive_eps = plot_df["eps_ttm"] > 0
+positive_eps = plot_df["eps_ttm_plot"] > 0
 
 for i, multiple in enumerate(multiples):
-    band_y = (plot_df["eps_ttm"] * multiple).where(positive_eps)
+    band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
     fig.add_trace(
         go.Scatter(
             x=plot_df["date"],
             y=band_y,
             mode="lines",
-            line=dict(width=1, dash="dot"),
+            line=dict(
+                width=1,
+                dash="dot",
+                shape="spline" if is_smooth else "linear",
+                smoothing=0.6 if is_smooth else 0,
+            ),
             name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
             fill="tonexty" if i > 0 else None,
             fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
             connectgaps=False,
-            hovertemplate=f"{multiple:.1f}x：%{{y:.2f}} 元<extra></extra>",
+            hovertemplate=f"{multiple:g}x：%{{y:.2f}} 元<extra></extra>",
         )
     )
 
@@ -437,39 +485,49 @@ fig.add_trace(
         mode="lines+markers" if freq_label == "年" else "lines",
         name="收盤價",
         line=dict(color="#111111", width=2.2),
-        hovertemplate="收盤價：%{y:.2f} 元<extra></extra>",
+        customdata=plot_df["eps_ttm"].to_numpy(),
+        hovertemplate="收盤價：%{y:.2f} 元<br>TTM EPS：%{customdata:.2f} 元<extra></extra>",
     )
 )
 
 # 1. 將標題獨立移到圖表外部，避免與 Plotly 畫布內的元件重疊
 st.subheader(f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）")
 
-# 2. 調整 Plotly 版面：移除內部標題、將圖例移至下方置中
+# 2. 調整 Plotly 版面：停用拖曳縮放（dragmode=False），讓手機點擊直接顯示日期與 EPS
 fig.update_layout(
-    title=None,  # 標題已移至外部，這裡設為 None
+    title=None,
     xaxis_title="",
     yaxis_title="股價（元）",
     hovermode="x unified",
+    dragmode=False,
     legend=dict(
         orientation="h",
         yanchor="top",
-        y=-0.18,       # 移到 X 軸下方，徹底避開上方工具列
+        y=-0.18,
         xanchor="center",
-        x=0.5,         # 置中對齊，在手機窄螢幕上會自動換行且整齊
+        x=0.5,
     ),
-    margin=dict(l=10, r=10, t=20, b=80),  # 底部預留空間給圖例
+    margin=dict(l=10, r=10, t=20, b=80),
     height=520,
 )
-fig.update_xaxes(rangeslider_visible=False)
+# 鎖定 X/Y 軸縮放，避免手機滑動或點擊時誤觸放大縮小
+fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
+fig.update_yaxes(fixedrange=True)
 
-# 3. 隱藏手機上容易遮擋畫面的常駐工具列（滑鼠移入或點擊才顯示）
+# 3. 隱藏手機上容易遮擋畫面的常駐工具列，並關閉滾輪/雙擊縮放
 st.plotly_chart(
     fig,
     use_container_width=True,
     config={
         "displayModeBar": "hover",
         "displaylogo": False,
+        "scrollZoom": False,
+        "doubleClick": False,
         "modeBarButtonsToRemove": [
+            "zoom2d",
+            "pan2d",
+            "zoomIn2d",
+            "zoomOut2d",
             "lasso2d",
             "select2d",
             "autoScale2d",
@@ -503,6 +561,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         """
         - 股價使用 FinMind 台股日資料的收盤價。
         - 週期切換：周線以每週五收盤價為基準，年線以每年底收盤價為基準。
+        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢（含輕微前視平滑）；若需嚴謹回測當時估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
