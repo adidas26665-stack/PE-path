@@ -441,23 +441,41 @@ fig.add_trace(
     )
 )
 
+# 1. 將標題獨立移到圖表外部，避免與 Plotly 畫布內的元件重疊
+st.subheader(f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）")
+
+# 2. 調整 Plotly 版面：移除內部標題、將圖例移至下方置中
 fig.update_layout(
-    title=f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）",
-    xaxis_title="日期",
+    title=None,  # 標題已移至外部，這裡設為 None
+    xaxis_title="",
     yaxis_title="股價（元）",
     hovermode="x unified",
     legend=dict(
         orientation="h",
-        yanchor="bottom",
-        y=1.02,
-        xanchor="right",
-        x=1,
+        yanchor="top",
+        y=-0.18,       # 移到 X 軸下方，徹底避開上方工具列
+        xanchor="center",
+        x=0.5,         # 置中對齊，在手機窄螢幕上會自動換行且整齊
     ),
-    margin=dict(l=20, r=20, t=65, b=20),
-    height=560,
+    margin=dict(l=10, r=10, t=20, b=80),  # 底部預留空間給圖例
+    height=520,
 )
 fig.update_xaxes(rangeslider_visible=False)
-st.plotly_chart(fig, use_container_width=True)
+
+# 3. 隱藏手機上容易遮擋畫面的常駐工具列（滑鼠移入或點擊才顯示）
+st.plotly_chart(
+    fig,
+    use_container_width=True,
+    config={
+        "displayModeBar": "hover",
+        "displaylogo": False,
+        "modeBarButtonsToRemove": [
+            "lasso2d",
+            "select2d",
+            "autoScale2d",
+        ],
+    },
+)
 
 # --------------------------- 財報明細與資料限制 ---------------------------
 
