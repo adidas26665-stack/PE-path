@@ -343,7 +343,7 @@ pe_percentile = (
 
 col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("最新收盤價", f"{curr_price:,.2f} 元")
-col2.metric("近四季 EPS（TTM）", f"{curr_eps:.2f} 元")
+col2.metric("近四季 EPS", f"{curr_eps:.2f} 元")
 
 if curr_eps < 0:
     pe_label = "虧損"
@@ -746,7 +746,7 @@ with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
         "保守估計可取得日",
         "季度",
         "單季 EPS",
-        "近四季 EPS（TTM）",
+        "近四季 EPS",
     ]
     st.dataframe(
         show_df.sort_values("財報期間截止日", ascending=False),
