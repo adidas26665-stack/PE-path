@@ -1,4 +1,3 @@
-Python
 from datetime import datetime, timedelta
 
 from FinMind.data import DataLoader
