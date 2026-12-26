@@ -311,3 +311,461 @@ df = pd.merge_asof(
 
 if df.empty:
     st.error("股價與已可取得的財報資料無法對齊，請增加檢視年數或稍後再試。")
+    st.stop()
+
+df["pe"] = np.where(
+    (df["eps_ttm"] > 0) & (df["Close"] > 0),
+    df["Close"] / df["eps_ttm"],
+    np.nan,
+)
+
+# 120 倍僅作歷史分布統計的極端值排除門檻，不刪除原始 PE。
+valid_pe = df.loc[
+    df["pe"].notna() & (df["pe"] > 0) & (df["pe"] < 120), "pe"
+]
+
+if valid_pe.empty:
+    st.warning("檢視期間內沒有可用的正本益比資料，可能是 EPS 長期為負或 PE 過高。")
+    st.stop()
+
+latest = df.iloc[-1]
+curr_price = float(latest["Close"])
+curr_eps = float(latest["eps_ttm"])
+curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
+median_pe = float(np.median(valid_pe))
+pe_percentile = (
+    float((valid_pe <= curr_pe).mean() * 100)
+    if np.isfinite(curr_pe)
+    else np.nan
+)
+
+# --------------------------- 指標卡片 ---------------------------
+
+col1, col2, col3, col4, col5 = st.columns(5)
+col1.metric("最新收盤價", f"{curr_price:,.2f} 元")
+col2.metric("近四季 EPS（TTM）", f"{curr_eps:.2f} 元")
+
+if curr_eps < 0:
+    pe_label = "虧損"
+elif curr_eps == 0:
+    pe_label = "EPS = 0"
+elif np.isfinite(curr_pe):
+    pe_label = f"{curr_pe:.1f}x"
+else:
+    pe_label = "無法計算"
+
+col3.metric("最新本益比（PE）", pe_label)
+col4.metric("期間中位數 PE", f"{median_pe:.1f}x")
+col5.metric(
+    "目前 PE 歷史百分位",
+    f"{pe_percentile:.1f}%" if np.isfinite(pe_percentile) else "N/A",
+)
+
+st.caption(
+    "歷史百分位僅以正 PE 且低於 120 倍的交易日計算；"
+    "最新 PE 若高於 120 倍仍會如實顯示，但不納入河流倍數統計。"
+)
+
+# --------------------------- 圖表顯示控制列 ---------------------------
+
+ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.1, 1.3, 1.5, 2.1])
+
+with ctrl_col1:
+    freq_label = st.radio(
+        "圖表顯示週期",
+        ["日", "周", "年"],
+        index=0,
+        horizontal=True,
+    )
+
+with ctrl_col2:
+    smooth_mode = st.radio(
+        "河流線條樣式",
+        ["平滑曲線", "階梯狀"],
+        index=0,
+        horizontal=True,
+        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
+    )
+
+with ctrl_col3:
+    multiple_mode = st.radio(
+        "河流倍數模式",
+        ["自訂倍數", "依歷史分位數"],
+        index=0,
+        horizontal=True,
+    )
+
+default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
+
+with ctrl_col4:
+    if multiple_mode == "自訂倍數":
+        custom_input = st.text_input(
+            "自訂河流倍數（逗號分隔）",
+            value="10, 14, 18, 22, 26, 30",
+            help="輸入正數倍數，會自動由小到大排序繪製。",
+        )
+        try:
+            parsed = sorted(
+                {
+                    float(x.strip())
+                    for x in custom_input.split(",")
+                    if x.strip() and float(x.strip()) > 0
+                }
+            )
+            if len(parsed) >= 2:
+                multiples = np.array(parsed, dtype=float)
+            else:
+                st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
+                multiples = np.array(default_multiples, dtype=float)
+        except ValueError:
+            st.error("格式錯誤，請用逗號分隔數字（例如：10, 14, 18, 22, 26, 30）。")
+            multiples = np.array(default_multiples, dtype=float)
+    else:
+        percentiles = (
+            [10, 30, 50, 70, 90]
+            if band_count == 5
+            else [10, 26, 42, 58, 74, 90]
+        )
+        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
+        st.caption(
+            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
+        )
+
+plot_df = resample_plot_data(df, freq_label)
+
+if plot_df.empty:
+    st.warning("切換後的週期無可用資料，請調整檢視年數或週期。")
+    st.stop()
+
+is_smooth = smooth_mode == "平滑曲線"
+if is_smooth:
+    plot_df = apply_smooth_eps(plot_df, df_eps_ttm)
+else:
+    plot_df = plot_df.copy()
+    plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
+
+# --------------------------- 河流圖 ---------------------------
+
+fig = go.Figure()
+colors = [
+    "rgba(46, 204, 113, 0.28)",
+    "rgba(52, 152, 219, 0.25)",
+    "rgba(241, 196, 15, 0.25)",
+    "rgba(230, 126, 34, 0.25)",
+    "rgba(231, 76, 60, 0.28)",
+]
+
+# EPS <= 0 的期間不繪製本益比河流，避免負值河流造成誤讀。
+positive_eps = plot_df["eps_ttm_plot"] > 0
+
+for i, multiple in enumerate(multiples):
+    band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["date"],
+            y=band_y,
+            mode="lines",
+            line=dict(
+                width=1,
+                dash="dot",
+                shape="spline" if is_smooth else "linear",
+                smoothing=0.6 if is_smooth else 0,
+            ),
+            name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
+            fill="tonexty" if i > 0 else None,
+            fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
+            connectgaps=False,
+            hovertemplate=f"{multiple:g}x：%{{y:.2f}} 元<extra></extra>",
+        )
+    )
+
+fig.add_trace(
+    go.Scatter(
+        x=plot_df["date"],
+        y=plot_df["Close"],
+        mode="lines+markers" if freq_label == "年" else "lines",
+        name="收盤價",
+        line=dict(color="#111111", width=2.2),
+        customdata=plot_df["eps_ttm"].to_numpy(),
+        hovertemplate="收盤價：%{y:.2f} 元<br>TTM EPS：%{customdata:.2f} 元<extra></extra>",
+    )
+)
+
+# 1. 將標題獨立移到圖表外部，避免與 Plotly 畫布內的元件重疊
+st.subheader(f"{symbol} 台股本益比河流圖（近 {years} 年｜{freq_label}線）")
+
+# 2. 調整 Plotly 版面：停用拖曳縮放（dragmode=False），保持畫面穩定
+fig.update_layout(
+    title=None,
+    xaxis_title="",
+    yaxis_title="股價（元）",
+    hovermode="x unified",
+    dragmode=False,
+    legend=dict(
+        orientation="h",
+        yanchor="top",
+        y=-0.18,
+        xanchor="center",
+        x=0.5,
+    ),
+    margin=dict(l=10, r=10, t=20, b=80),
+    height=520,
+)
+# 鎖定 X/Y 軸縮放，避免手機滑動或點擊時誤觸放大縮小
+fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
+fig.update_yaxes(fixedrange=True)
+
+# 3. 使用 components.html 注入重新設計的觸控狀態機
+chart_config = {
+    "displayModeBar": "hover",
+    "displaylogo": False,
+    "scrollZoom": False,
+    "doubleClick": False,
+    "responsive": True,
+    "modeBarButtonsToRemove": [
+        "zoom2d",
+        "pan2d",
+        "zoomIn2d",
+        "zoomOut2d",
+        "lasso2d",
+        "select2d",
+        "autoScale2d",
+    ],
+}
+
+chart_html = fig.to_html(
+    full_html=False,
+    include_plotlyjs="cdn",
+    config=chart_config,
+    div_id="pe-river-chart",
+)
+
+touch_script = """
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+  }
+  #pe-river-chart {
+    width: 100% !important;
+    height: 520px !important;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+</style>
+<script>
+  (function () {
+    const LONG_PRESS_MS = 250;   // 長按成立時間（毫秒）
+    const MOVE_TOLERANCE = 10;   // 允許的手指微動容許距離（像素）
+
+    function initTouchController() {
+      const plotDiv = document.getElementById("pe-river-chart");
+      if (!plotDiv || !plotDiv._fullLayout || !window.Plotly || !Plotly.Fx) {
+        setTimeout(initTouchController, 80);
+        return;
+      }
+
+      // 狀態機變數
+      let state = "idle"; // "idle" | "pending" | "active"
+      let pressTimer = null;
+      let startX = 0;
+      let startY = 0;
+      let latestX = 0;
+      let latestY = 0;
+      let blockMouseUntil = 0;
+
+      // 攔截手機瀏覽器放開後補發的合成滑鼠/點擊事件，避免提示框重新出現
+      const mouseGuardEvents = ["mousemove", "mouseover", "mousedown", "mouseup", "click"];
+      mouseGuardEvents.forEach(function (evtName) {
+        plotDiv.addEventListener(evtName, function (e) {
+          if (Date.now() < blockMouseUntil && e.isTrusted) {
+            e.stopPropagation();
+            e.preventDefault();
+          }
+        }, true);
+      });
+
+      function getPointIndexByClientX(clientX) {
+        const dragLayer = plotDiv.querySelector(".nsewdrag");
+        const xaxis = plotDiv._fullLayout.xaxis;
+        const closeTrace = plotDiv.data && plotDiv.data[plotDiv.data.length - 1];
+        if (!dragLayer || !xaxis || !closeTrace || !closeTrace.x || !closeTrace.x.length) {
+          return -1;
+        }
+
+        const rect = dragLayer.getBoundingClientRect();
+        const relX = Math.max(0, Math.min(clientX - rect.left, rect.width));
+        const targetVal = xaxis.p2d(relX);
+        const targetTime = new Date(targetVal).getTime();
+
+        const xArr = closeTrace.x;
+        let closestIdx = 0;
+        let minDiff = Infinity;
+
+        for (let i = 0; i < xArr.length; i++) {
+          const t = new Date(xArr[i]).getTime();
+          const diff = Math.abs(t - targetTime);
+          if (diff < minDiff) {
+            minDiff = diff;
+            closestIdx = i;
+          }
+        }
+        return closestIdx;
+      }
+
+      function showHoverAtClientPos(clientX, clientY) {
+        const pointIdx = getPointIndexByClientX(clientX);
+        if (pointIdx < 0) return;
+
+        // 同步顯示所有曲線在該日期的數值（與 x unified 效果一致，且不依賴 mousemove）
+        const hoverTargets = [];
+        for (let i = 0; i < plotDiv.data.length; i++) {
+          hoverTargets.push({ curveNumber: i, pointNumber: pointIdx });
+        }
+
+        try {
+          Plotly.Fx.hover(plotDiv, hoverTargets, "xy");
+        } catch (err) {}
+      }
+
+      function clearHoverAll() {
+        try {
+          Plotly.Fx.unhover(plotDiv);
+        } catch (err) {}
+
+        plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {
+          el.remove();
+        });
+      }
+
+      function resetToIdle(shouldClear) {
+        if (pressTimer) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+        state = "idle";
+        if (shouldClear) {
+          clearHoverAll();
+          // 短暫封鎖瀏覽器後續可能補發的觸控相容滑鼠事件
+          blockMouseUntil = Date.now() + 450;
+          setTimeout(clearHoverAll, 40);
+          setTimeout(clearHoverAll, 120);
+        }
+      }
+
+      // --- 觸控事件（使用 capture 階段優先處理，避免與 Plotly 內部衝突） ---
+
+      plotDiv.addEventListener("touchstart", function (e) {
+        // 雙指以上操作：立即中止並清除 EPS
+        if (!e.touches || e.touches.length !== 1) {
+          resetToIdle(true);
+          return;
+        }
+
+        const touch = e.touches[0];
+        startX = touch.clientX;
+        startY = touch.clientY;
+        latestX = touch.clientX;
+        latestY = touch.clientY;
+        state = "pending";
+
+        if (pressTimer) clearTimeout(pressTimer);
+        pressTimer = setTimeout(function () {
+          if (state === "pending") {
+            state = "active";
+            // 使用手指當下的最新座標（而非 touchstart 原始座標）
+            showHoverAtClientPos(latestX, latestY);
+          }
+        }, LONG_PRESS_MS);
+      }, { passive: true, capture: true });
+
+      plotDiv.addEventListener("touchmove", function (e) {
+        // 過程中變成雙指操作：立即取消並清除
+        if (!e.touches || e.touches.length !== 1) {
+          resetToIdle(true);
+          return;
+        }
+
+        const touch = e.touches[0];
+        latestX = touch.clientX;
+        latestY = touch.clientY;
+
+        if (state === "pending") {
+          const dx = latestX - startX;
+          const dy = latestY - startY;
+          const distance = Math.hypot(dx, dy);
+          // 僅在超過容許距離時才取消長按，確保一般上下滑動網頁不受影響
+          if (distance > MOVE_TOLERANCE) {
+            resetToIdle(false);
+          }
+        } else if (state === "active") {
+          // 長按拖曳期間：阻止網頁捲動，並即時更新日期、股價與 EPS
+          if (e.cancelable) e.preventDefault();
+          showHoverAtClientPos(latestX, latestY);
+        }
+      }, { passive: false, capture: true });
+
+      function onTouchEnd(e) {
+        if (state === "active") {
+          if (e.cancelable) e.preventDefault();
+          resetToIdle(true);
+        } else if (state === "pending") {
+          // 短按放開：取消計時，不顯示 EPS
+          resetToIdle(false);
+          blockMouseUntil = Date.now() + 450;
+          clearHoverAll();
+        } else {
+          resetToIdle(false);
+        }
+      }
+
+      plotDiv.addEventListener("touchend", onTouchEnd, { passive: false, capture: true });
+      plotDiv.addEventListener("touchcancel", onTouchEnd, { passive: false, capture: true });
+    }
+
+    initTouchController();
+  })();
+</script>
+"""
+
+components.html(chart_html + touch_script, height=540, scrolling=False)
+
+# --------------------------- 財報明細與資料限制 ---------------------------
+
+with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
+    show_df = df_eps_ttm[
+        ["date", "available_date", "quarter_key", "eps", "eps_ttm"]
+    ].copy()
+    show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
+    show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
+    show_df.columns = [
+        "財報期間截止日",
+        "保守估計可取得日",
+        "季度",
+        "單季 EPS",
+        "近四季 EPS（TTM）",
+    ]
+    st.dataframe(
+        show_df.sort_values("財報期間截止日", ascending=False),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+with st.expander("ℹ️ 計算方式與資料注意事項"):
+    st.markdown(
+        """
+        - 股價使用 FinMind 台股日資料的收盤價。
+        - 週期切換：周線以每週五收盤價為基準，年線以每年底收盤價為基準。
+        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢（含輕微前視平滑）；若需嚴謹回測當時估值，請切換至「階梯狀」。
+        - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
+        - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
+        - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
+        - 缺少季度或 EPS 非數值時，不會硬湊進 TTM。
+        - 本益比只適用於正 EPS；虧損期間不繪製河流。
+        - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
+        - 股票分割、減資、除權息及財報重編可能影響歷史價格與 EPS 的可比性，使用前仍應核對公司重大事件。
+        """
+    )
