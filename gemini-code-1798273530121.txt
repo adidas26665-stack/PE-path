@@ -1,3 +1,8 @@
-pe_river_app/
-├── requirements.txt   # 所需套件清單
-└── app.py             # 主程式
+Plaintext
+streamlit>=1.35.0
+pandas>=2.0.0
+numpy>=1.24.0
+plotly>=5.20.0
+yfinance>=0.2.40
+FinMind>=1.6.0
+requests>=2.31.0
