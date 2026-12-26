@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date
 from dateutil.relativedelta import relativedelta
 
 import numpy as np
@@ -22,10 +22,6 @@ st.caption("以台股歷史收盤價及 FinMind 財報 EPS 計算 TTM 本益比�
 
 
 # --------------------------- 共用資料處理 ---------------------------
-
-def _empty_error(message: str):
-    return None, None, message
-
 
 def _to_numeric(series: pd.Series) -> pd.Series:
     """將 API 欄位安全轉為數值。"""
@@ -55,9 +51,8 @@ def _quarter_end_to_available_date(period_end: pd.Timestamp) -> pd.Timestamp:
 
 def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
     """
-    FinMind 的 EPS 財報值按財報期間整理。
-    台灣損益表的 Q2/Q3/年度 EPS 可能是年初累計值，先轉成單季 EPS，
-    再以連續四季計算 TTM。此處以同年度各季資料差分。
+    FinMind 的 taiwan_stock_financial_statement 回傳的 EPS 已為單季 EPS。
+    此處直接解析數值、以季度 (period) 去重，並加上保守估計的財報可取得日。
     """
     if df_fin is None or df_fin.empty:
         return pd.DataFrame()
@@ -71,38 +66,14 @@ def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     eps["date"] = pd.to_datetime(eps["date"], errors="coerce")
-    eps["eps_cumulative"] = _to_numeric(eps["value"])
-    eps = eps.dropna(subset=["date", "eps_cumulative"])
-    eps = eps.sort_values("date").drop_duplicates("date", keep="last")
-
+    eps["eps"] = _to_numeric(eps["value"])
+    eps = eps.dropna(subset=["date", "eps"])
     if eps.empty:
         return pd.DataFrame()
 
-    eps["fiscal_year"] = eps["date"].dt.year
-    eps["quarter"] = eps["date"].dt.quarter
     eps["period"] = eps["date"].dt.to_period("Q")
-    eps = eps.sort_values("period").reset_index(drop=True)
-
-    # 同一年度的季報 EPS 以累計值呈現時，差分還原單季 EPS。
-    eps["eps"] = eps.groupby("fiscal_year")["eps_cumulative"].diff()
-    q1 = eps["quarter"].eq(1)
-    eps.loc[q1, "eps"] = eps.loc[q1, "eps_cumulative"]
-
-    # 年度報表通常代表全年累計，Q4 = 全年累計 - Q3 累計。
-    # 若同年度缺少 Q3，不能可靠推算 Q4，保留 NaN 以避免錯誤 TTM。
-    q4 = eps["quarter"].eq(4)
-    for idx in eps.index[q4]:
-        year = eps.at[idx, "fiscal_year"]
-        q3_rows = eps.index[
-            (eps["fiscal_year"] == year) & (eps["quarter"] == 3)
-        ]
-        if len(q3_rows) == 1:
-            q3_idx = q3_rows[0]
-            eps.at[idx, "eps"] = (
-                eps.at[idx, "eps_cumulative"] - eps.at[q3_idx, "eps_cumulative"]
-            )
-        else:
-            eps.at[idx, "eps"] = np.nan
+    # 以 period 去重，避免同一季因日期不同（如財報重編）造成重複列
+    eps = eps.sort_values("date").drop_duplicates("period", keep="last")
 
     eps["available_date"] = eps["date"].apply(_quarter_end_to_available_date)
     eps["quarter_key"] = eps["period"].astype(str)
@@ -140,59 +111,67 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
 # --------------------------- 台股資料抓取 ---------------------------
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
+    """
+    僅負責抓取成功資料並進行快取。
+    若發生 API 錯誤或資料缺失則直接拋出例外，避免 Streamlit 將失敗結果快取 1 小時。
+    """
+    api = DataLoader()
+    if token.strip():
+        api.login_by_token(api_token=token.strip())
+
+    today = date.today()
+    price_start = (today - relativedelta(years=years)).strftime("%Y-%m-%d")
+    # 多抓約 2 年財報，以便涵蓋起始日之前的四季 TTM。
+    financial_start = (
+        today - relativedelta(years=years + 2)
+    ).strftime("%Y-%m-%d")
+
+    df_price = api.taiwan_stock_daily(
+        stock_id=stock_id,
+        start_date=price_start,
+    )
+    if df_price is None or df_price.empty:
+        raise ValueError(
+            f"找不到台股 {stock_id} 的股價資料，請確認代號或 FinMind API 權限。"
+        )
+
+    if not {"date", "close"}.issubset(df_price.columns):
+        raise ValueError("FinMind 股價資料欄位格式與預期不同，請稍後再試。")
+
+    df_price = df_price[["date", "close"]].copy()
+    df_price["date"] = pd.to_datetime(df_price["date"], errors="coerce")
+    df_price["Close"] = _to_numeric(df_price.pop("close"))
+    df_price = (
+        df_price.dropna(subset=["date", "Close"])
+        .drop_duplicates("date", keep="last")
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    df_fin = api.taiwan_stock_financial_statement(
+        stock_id=stock_id,
+        start_date=financial_start,
+    )
+    if df_fin is None or df_fin.empty:
+        raise ValueError(f"找不到台股 {stock_id} 的財報資料。")
+
+    df_eps = prepare_tw_eps(df_fin)
+    if df_eps.empty:
+        raise ValueError(f"台股 {stock_id} 無可用 EPS 欄位資料。")
+
+    return df_price, df_eps
+
+
 def fetch_tw_stock(stock_id: str, years: int, token: str = ""):
-    """抓取台股日收盤價與 FinMind EPS 財報。"""
+    """包裝快取函式，統一捕捉錯誤，確保錯誤不會被快取。"""
     try:
-        api = DataLoader()
-        if token.strip():
-            api.login_by_token(api_token=token.strip())
-
-        today = date.today()
-        price_start = (today - relativedelta(years=years)).strftime("%Y-%m-%d")
-        # 多抓約 2 年財報，以便涵蓋起始日之前的四季 TTM。
-        financial_start = (
-            today - relativedelta(years=years + 2)
-        ).strftime("%Y-%m-%d")
-
-        df_price = api.taiwan_stock_daily(
-            stock_id=stock_id,
-            start_date=price_start,
-        )
-        if df_price is None or df_price.empty:
-            return _empty_error(
-                f"找不到台股 {stock_id} 的股價資料，請確認代號或 FinMind API 權限。"
-            )
-
-        if not {"date", "close"}.issubset(df_price.columns):
-            return _empty_error("FinMind 股價資料欄位格式與預期不同，請稍後再試。")
-
-        df_price = df_price[["date", "close"]].copy()
-        df_price["date"] = pd.to_datetime(df_price["date"], errors="coerce")
-        df_price["Close"] = _to_numeric(df_price.pop("close"))
-        df_price = (
-            df_price.dropna(subset=["date", "Close"])
-            .drop_duplicates("date", keep="last")
-            .sort_values("date")
-            .reset_index(drop=True)
-        )
-
-        df_fin = api.taiwan_stock_financial_statement(
-            stock_id=stock_id,
-            start_date=financial_start,
-        )
-        if df_fin is None or df_fin.empty:
-            return df_price, None, f"找不到台股 {stock_id} 的財報資料。"
-
-        df_eps = prepare_tw_eps(df_fin)
-        if df_eps.empty:
-            return df_price, None, f"台股 {stock_id} 無可用 EPS 欄位資料。"
-
+        df_price, df_eps = fetch_tw_stock_raw(stock_id, years, token)
         return df_price, df_eps, None
-
+    except ValueError as exc:
+        return None, None, str(exc)
     except Exception as exc:
-        return _empty_error(
-            f"FinMind 資料抓取失敗：{type(exc).__name__}: {exc}"
-        )
+        return None, None, f"FinMind 資料抓取失敗：{type(exc).__name__}: {exc}"
 
 
 # --------------------------- 側邊欄查詢 ---------------------------
@@ -424,10 +403,10 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
         - 股價使用 FinMind 台股日資料的收盤價。
-        - EPS 使用 FinMind 財務報表中的 EPS 欄位；程式先將同年度累計 EPS 差分還原為單季 EPS，再加總連續四季。
+        - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
-        - 缺少季度、EPS 非數值或無法推算的 Q4，不會硬湊進 TTM。
+        - 缺少季度或 EPS 非數值時，不會硬湊進 TTM。
         - 本益比只適用於正 EPS；虧損期間不繪製河流。
         - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
         - 股票分割、減資、除權息及財報重編可能影響歷史價格與 EPS 的可比性，使用前仍應核對公司重大事件。
