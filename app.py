@@ -168,6 +168,23 @@ def apply_smooth_eps(
 
 # --------------------------- 台股資料抓取 ---------------------------
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_tw_stock_name(stock_id: str, token: str = "") -> str:
+    """透過 FinMind 取得台股中文名稱（如 2330 -> 台積電），失敗時回傳空字串。"""
+    try:
+        api = DataLoader()
+        if token.strip():
+            api.login_by_token(api_token=token.strip())
+        df_info = api.taiwan_stock_info()
+        if df_info is not None and not df_info.empty:
+            row = df_info.loc[df_info["stock_id"].astype(str) == str(stock_id)]
+            if not row.empty and "stock_name" in row.columns:
+                return str(row.iloc[0]["stock_name"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tw_stock_raw(stock_id: str, years: int, token: str = ""):
     """
@@ -286,6 +303,9 @@ if not symbol.isdigit():
 
 with st.spinner(f"正在抓取台股 {symbol} 的股價與財報資料..."):
     df_price, df_eps, err = fetch_tw_stock(symbol, years, api_token)
+    stock_name = fetch_tw_stock_name(symbol, api_token)
+
+display_title = f"{symbol} {stock_name}".strip()
 
 if err:
     st.error(err)
@@ -495,18 +515,18 @@ fig.add_trace(
     )
 )
 
-# 1. 將圖表標題獨立移到外部、簡化文字並縮小字體
+# 1. 將圖表標題獨立移到外部、顯示「代號 中文名稱 河流圖（近 X 年）」
 st.markdown(
     f"<div style='font-size: 1.15rem; font-weight: 600; margin: 0.4rem 0 0.2rem;'>"
-    f"{symbol} 河流圖（近 {years} 年）</div>",
+    f"{display_title} 河流圖（近 {years} 年）</div>",
     unsafe_allow_html=True,
 )
 
-# 2. 調整 Plotly 版面：停用拖曳縮放，並確保左側 Y 軸數字完整顯示不被切掉
+# 2. 移除 Y 軸「股價（元）」標題，並保留足夠空間避免數字被切掉
 fig.update_layout(
     title=None,
     xaxis_title="",
-    yaxis_title="股價（元）",
+    yaxis_title="",
     hovermode="x unified",
     dragmode=False,
     legend=dict(
@@ -516,7 +536,7 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=50, r=10, t=20, b=80),
+    margin=dict(l=42, r=10, t=20, b=80),
     height=520,
 )
 # 鎖定 X/Y 軸縮放，並自動預留 Y 軸標籤空間
