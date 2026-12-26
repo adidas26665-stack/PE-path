@@ -1,0 +1,3 @@
+pe_river_app/
+├── requirements.txt   # 所需套件清單
+└── app.py             # 主程式
