@@ -576,7 +576,7 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=34, r=4, t=18, b=80),
+    margin=dict(l=35, r=4, t=18, b=80),
     height=520,
 )
 # 鎖定 X/Y 軸縮放，並貼齊左側減少留白
