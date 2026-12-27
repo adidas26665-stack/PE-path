@@ -1,5 +1,6 @@
 """台股本益比河流圖：以 FinMind 日收盤價與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原）。"""
 
+import json
 from datetime import date
 from html import escape as html_escape
 from dateutil.relativedelta import relativedelta
@@ -929,172 +930,118 @@ chart_html = fig.to_html(
     div_id="pe-river-chart",
 )
 
-full_page_html = f"""<!DOCTYPE html>
+# 手機長按用的資料直接由 Python 傳給 JS（避免讀到 Plotly 編碼過的陣列）
+touch_data = json.dumps(
+    [
+        [d.strftime("%Y-%m-%d"),
+         None if pd.isna(c) else round(float(c), 2),
+         None if pd.isna(e) else round(float(e), 2)]
+        for d, c, e in zip(plot_df["date"], plot_df["Close"], plot_df["eps_ttm"])
+    ]
+)
+
+# 一般字串（非 f-string），CSS / JS 的大括號不需重複
+page_template = """<!DOCTYPE html>
 <html>
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    html, body {{
-      margin: 0;
-      padding: 0;
-      overflow: hidden;
-      background: transparent;
-    }}
-    #pe-river-chart {{
-      width: 100% !important;
-      height: 520px !important;
-      -webkit-user-select: none;
-      user-select: none;
-      -webkit-touch-callout: none;
-    }}
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:transparent;
+    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+  #pe-river-chart { position:relative; width:100% !important; height:520px !important; }
+  #touch-layer { display:none; position:absolute; z-index:20; touch-action:pan-y;
+    -webkit-tap-highlight-color:transparent; }
+  @media (pointer: coarse) { #touch-layer { display:block; } }
+  #vline, #dot, #tip { display:none; position:absolute; pointer-events:none; }
+  #vline { top:0; bottom:0; width:1px; background:#666; }
+  #dot { width:9px; height:9px; margin:-5px 0 0 -5px; border-radius:50%;
+    background:#111; border:1px solid #fff; }
+  #tip { top:4px; padding:6px 10px; border-radius:6px; background:rgba(255,255,255,.95);
+    border:1px solid #bbb; color:#111; font:13px/1.5 sans-serif; white-space:nowrap; }
+</style>
 </head>
 <body>
-  {chart_html}
-  <script>
-    (function () {{
-      const LONG_PRESS_MS = 250;
-      const MOVE_TOLERANCE = 10;
+__CHART__
+<script>
+(function () {
+  const DATA = __DATA__;
+  const LONG_PRESS_MS = 250, TOLERANCE = 10;
 
-      function initTouchController() {{
-        const plotDiv = document.getElementById("pe-river-chart");
-        if (!plotDiv || !plotDiv._fullLayout || !window.Plotly || !Plotly.Fx) {{
-          setTimeout(initTouchController, 80);
-          return;
-        }}
+  function init() {
+    const gd = document.getElementById("pe-river-chart");
+    if (!gd || !gd._fullLayout || !gd._fullLayout.xaxis) return setTimeout(init, 80);
 
-        let state = "idle"; // "idle" | "pending" | "active"
-        let pressTimer = null;
-        let startX = 0, startY = 0;
-        let latestX = 0, latestY = 0;
-        let blockMouseUntil = 0;
+    const layer = document.createElement("div");
+    layer.id = "touch-layer";
+    layer.innerHTML = '<div id="vline"></div><div id="dot"></div><div id="tip"></div>';
+    gd.appendChild(layer);
+    const [vline, dot, tip] = layer.children;
+    let timer = null, active = false, x0 = 0, y0 = 0, lastX = 0;
 
-        ["mousemove", "mouseover", "mousedown", "mouseup", "click"].forEach(function (evtName) {{
-          plotDiv.addEventListener(evtName, function (e) {{
-            if (Date.now() < blockMouseUntil && e.isTrusted) {{
-              e.stopPropagation();
-              e.preventDefault();
-            }}
-          }}, true);
-        }});
+    // 觸控層只蓋住繪圖區，圖例仍可點擊
+    function place() {
+      const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis;
+      Object.assign(layer.style, { left: xa._offset + "px", top: ya._offset + "px",
+        width: xa._length + "px", height: ya._length + "px" });
+    }
+    place();
+    gd.on("plotly_afterplot", place);
 
-        function getPointIndexByClientX(clientX) {{
-          const dragLayer = plotDiv.querySelector(".nsewdrag");
-          const xaxis = plotDiv._fullLayout.xaxis;
-          const closeTrace = plotDiv.data && plotDiv.data[plotDiv.data.length - 1];
-          if (!dragLayer || !xaxis || !closeTrace || !closeTrace.x || !closeTrace.x.length) {{
-            return -1;
-          }}
-          const rect = dragLayer.getBoundingClientRect();
-          const relX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-          const targetVal = xaxis.p2d(relX);
-          const targetTime = new Date(targetVal).getTime();
-          const xArr = closeTrace.x;
-          let closestIdx = 0;
-          let minDiff = Infinity;
-          for (let i = 0; i < xArr.length; i++) {{
-            const diff = Math.abs(new Date(xArr[i]).getTime() - targetTime);
-            if (diff < minDiff) {{
-              minDiff = diff;
-              closestIdx = i;
-            }}
-          }}
-          return closestIdx;
-        }}
+    function show() {
+      const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis;
+      const px = lastX - layer.getBoundingClientRect().left;
+      let best = null, bx = 0, min = Infinity;
+      for (const row of DATA) {
+        const p = xa.l2p(xa.d2l(row[0]));
+        if (row[1] !== null && Math.abs(p - px) < min) { min = Math.abs(p - px); best = row; bx = p; }
+      }
+      if (!best) return;
+      vline.style.left = dot.style.left = bx + "px";
+      dot.style.top = ya.l2p(best[1]) + "px";
+      tip.innerHTML = "<b>" + best[0] + "</b><br>收盤價：" + best[1].toFixed(2) + " 元<br>TTM EPS：" +
+        (best[2] === null ? "—" : best[2].toFixed(2) + " 元");
+      vline.style.display = dot.style.display = tip.style.display = "block";
+      // 提示框放在手指的另一側，避免被擋住
+      tip.style.left = Math.max(0, bx > xa._length / 2 ? bx - tip.offsetWidth - 12 : bx + 12) + "px";
+    }
 
-        function showHoverAtClientPos(clientX) {{
-          const pointIdx = getPointIndexByClientX(clientX);
-          if (pointIdx < 0) return;
-          // 只觸發最後一條「收盤價」曲線（包含收盤價與 TTM EPS），不顯示河流倍數
-          const closeCurveIdx = plotDiv.data.length - 1;
-          try {{
-            Plotly.Fx.hover(plotDiv, [{{ curveNumber: closeCurveIdx, pointNumber: pointIdx }}], "xy");
-          }} catch (err) {{}}
-        }}
+    function hide() {
+      clearTimeout(timer);
+      active = false;
+      vline.style.display = dot.style.display = tip.style.display = "none";
+    }
 
-        function clearHoverAll() {{
-          try {{
-            Plotly.Fx.unhover(plotDiv);
-          }} catch (err) {{}}
-          plotDiv.querySelectorAll(".hoverlayer .hovertext, .hoverlayer .spikeline").forEach(function (el) {{
-            el.remove();
-          }});
-        }}
+    layer.addEventListener("touchstart", function (e) {
+      hide();
+      if (e.touches.length !== 1) return;
+      x0 = lastX = e.touches[0].clientX;
+      y0 = e.touches[0].clientY;
+      timer = setTimeout(function () { active = true; show(); }, LONG_PRESS_MS);
+    }, { passive: true });
 
-        function resetToIdle(shouldClear) {{
-          if (pressTimer) {{
-            clearTimeout(pressTimer);
-            pressTimer = null;
-          }}
-          state = "idle";
-          if (shouldClear) {{
-            clearHoverAll();
-            blockMouseUntil = Date.now() + 450;
-            setTimeout(clearHoverAll, 40);
-            setTimeout(clearHoverAll, 120);
-          }}
-        }}
+    layer.addEventListener("touchmove", function (e) {
+      const t = e.touches[0];
+      lastX = t.clientX;
+      if (active) {
+        if (e.cancelable) e.preventDefault();   // 長按成立後禁止頁面捲動
+        show();
+      } else if (Math.hypot(t.clientX - x0, t.clientY - y0) > TOLERANCE) {
+        clearTimeout(timer);                    // 一般滑動：交給頁面捲動
+      }
+    }, { passive: false });
 
-        plotDiv.addEventListener("touchstart", function (e) {{
-          if (!e.touches || e.touches.length !== 1) {{
-            resetToIdle(true);
-            return;
-          }}
-          const t = e.touches[0];
-          startX = latestX = t.clientX;
-          startY = latestY = t.clientY;
-          state = "pending";
-          if (pressTimer) clearTimeout(pressTimer);
-          pressTimer = setTimeout(function () {{
-            if (state === "pending") {{
-              state = "active";
-              showHoverAtClientPos(latestX);
-            }}
-          }}, LONG_PRESS_MS);
-        }}, {{ passive: true, capture: true }});
-
-        plotDiv.addEventListener("touchmove", function (e) {{
-          if (!e.touches || e.touches.length !== 1) {{
-            resetToIdle(true);
-            return;
-          }}
-          const t = e.touches[0];
-          latestX = t.clientX;
-          latestY = t.clientY;
-          if (state === "pending") {{
-            if (Math.hypot(latestX - startX, latestY - startY) > MOVE_TOLERANCE) {{
-              resetToIdle(false);
-            }}
-          }} else if (state === "active") {{
-            if (e.cancelable) e.preventDefault();
-            showHoverAtClientPos(latestX);
-          }}
-        }}, {{ passive: false, capture: true }});
-
-        function onTouchEnd(e) {{
-          if (state === "active") {{
-            if (e.cancelable) e.preventDefault();
-            resetToIdle(true);
-          }} else if (state === "pending") {{
-            resetToIdle(false);
-            blockMouseUntil = Date.now() + 450;
-            clearHoverAll();
-          }} else {{
-            resetToIdle(false);
-          }}
-        }}
-
-        plotDiv.addEventListener("touchend", onTouchEnd, {{ passive: false, capture: true }});
-        plotDiv.addEventListener("touchcancel", onTouchEnd, {{ passive: false, capture: true }});
-      }}
-
-      initTouchController();
-    }})();
-  </script>
+    layer.addEventListener("touchend", hide);
+    layer.addEventListener("touchcancel", hide);
+    layer.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  }
+  init();
+})();
+</script>
 </body>
 </html>
 """
+full_page_html = page_template.replace("__CHART__", chart_html).replace("__DATA__", touch_data)
 
 components.html(full_page_html, height=540, scrolling=False)
 
