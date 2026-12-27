@@ -882,9 +882,18 @@ if plot_df.empty:
 is_smooth = smooth_mode == "平滑曲線"
 if is_smooth:
     plot_df = apply_smooth_eps(plot_df, df_eps_ttm)
+    # 讓平滑曲線模式下的顯示倍率與河流線條使用同一基準的 EPS，避免數值與線條高低錯位
+    plot_df["pe_display"] = np.where(
+        (plot_df["eps_ttm_plot"] > 0) & (plot_df["Close"] > 0),
+        plot_df["Close"] / plot_df["eps_ttm_plot"],
+        np.nan,
+    )
+    plot_df["eps_display"] = plot_df["eps_ttm_plot"]
 else:
     plot_df = plot_df.copy()
     plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
+    plot_df["pe_display"] = plot_df["pe"]
+    plot_df["eps_display"] = plot_df["eps_ttm"]
 
 fig = make_subplots(
     rows=2,
@@ -950,11 +959,11 @@ for row in plot_df.itertuples():
         chg_str = f"{sign}{row.chg:.2f} ({sign}{row.chg_pct:.2f}%)"
     else:
         chg_str = "—"
-    eps_str = f"{row.eps_ttm:.2f} 元" if pd.notna(row.eps_ttm) else "—"
-    if pd.notna(row.eps_ttm) and row.eps_ttm <= 0:
+    eps_str = f"{row.eps_display:.2f} 元" if pd.notna(row.eps_display) else "—"
+    if pd.notna(row.eps_display) and row.eps_display <= 0:
         pe_str = "虧損(無PE)"
-    elif pd.notna(row.pe):
-        pe_str = f"{row.pe:.1f}x"
+    elif pd.notna(row.pe_display):
+        pe_str = f"{row.pe_display:.1f}x"
     else:
         pe_str = "—"
     hover_texts.append(
@@ -1096,11 +1105,11 @@ touch_data = json.dumps(
         for d, c, e, ch, cp, v, p, lo, hi in zip(
             plot_df["date"],
             plot_df["Close"],
-            plot_df["eps_ttm"],
+            plot_df["eps_display"],
             plot_df["chg"],
             plot_df["chg_pct"],
             plot_df["Volume"],
-            plot_df["pe"],
+            plot_df["pe_display"],
             plot_df["Low"],
             plot_df["High"],
         )
@@ -1412,7 +1421,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
         - 週期切換：日線為每日 K 棒；周線以每週（至週五）聚合 OHLC 與加總成交量；月線以每月聚合 OHLC 與加總成交量。
         - 顏色定義：主圖 K 棒與下方成交量柱狀圖皆採台股習慣的「紅漲綠跌」。
-        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢（含輕微前視平滑）；若需嚴謹回測當時估值，請切換至「階梯狀」。
+        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢，且圖表顯示倍率與線條基準一致；若需嚴謹回測當時估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
