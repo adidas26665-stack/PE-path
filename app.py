@@ -588,7 +588,6 @@ with st.sidebar:
         width=0,
     )
 
-    # 2. 修改為 1~10 年，預設顯示 2 年
     years = st.slider("檢視年數", min_value=1, max_value=10, value=2)
     band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
     run_btn = st.button(
@@ -673,7 +672,6 @@ with ctrl_col3:
     )
 
 with ctrl_col4:
-    # 3. 預設顯示「依歷史分位數」
     multiple_mode = st.radio(
         "河流倍數模式",
         ["自訂倍數", "依歷史分位數"],
@@ -1088,9 +1086,9 @@ page_template = """<!DOCTYPE html>
 <div id="chart-wrap">
   __CHART__
   <div id="zoom-bar" style="display:none;">
-    <button id="btn-zoom-in" type="button" title="以最右側為基準放大">＋ 放大</button>
-    <button id="btn-zoom-out" type="button" title="以最右側為基準縮小">－ 縮小</button>
     <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
+    <button id="btn-zoom-out" type="button" title="以最右側為基準縮小">－ 縮小</button>
+    <button id="btn-zoom-in" type="button" title="以最右側為基準放大">＋ 放大</button>
   </div>
 </div>
 <script>
@@ -1099,7 +1097,6 @@ page_template = """<!DOCTYPE html>
   const FREQ = "__FREQ__";
   const LONG_PRESS_MS = 250, TOLERANCE = 10;
 
-  // 依據螢幕寬度回傳合適的圖表高度，並通知 Streamlit iframe 同步調整高度
   function getTargetHeight() {
     const w = window.innerWidth || document.documentElement.clientWidth || 800;
     if (w <= 480) return 440;
@@ -1133,7 +1130,6 @@ page_template = """<!DOCTYPE html>
     const [vline, dot, tip] = layer.children;
     let timer = null, active = false, x0 = 0, y0 = 0, lastX = 0, xs = null;
 
-    // 縮放狀態：記錄目前顯示的資料起點索引（終點固定為最新一筆 DATA.length - 1）
     const total = DATA.length;
     let startIdx = 0;
 
@@ -1142,7 +1138,6 @@ page_template = """<!DOCTYPE html>
       const startDate = DATA[startIdx][0];
       const endDate = DATA[total - 1][0];
 
-      // 依目前可視範圍動態計算價格與成交量 Y 軸範圍
       let minP = Infinity, maxP = -Infinity, maxV = 0;
       for (let i = startIdx; i < total; i++) {
         const row = DATA[i];
@@ -1207,7 +1202,6 @@ page_template = """<!DOCTYPE html>
         height: (bottom - top) + "px"
       });
 
-      // 將縮放按鈕列精準置於河流圖底部與成交量頂部中間
       if (ya2) {
         const gapMid = (ya._offset + ya._length + ya2._offset) / 2;
         zoomBar.style.top = Math.round(gapMid - (zoomBar.offsetHeight / 2 || 13)) + "px";
@@ -1311,7 +1305,31 @@ full_page_html = (
     .replace("__FREQ__", freq_label)
 )
 
-components.html(full_page_html, height=620, scrolling=False)
+st.markdown(
+    """
+    <style>
+      iframe[title="streamlit_components.v1.components.html"],
+      div[data-testid="stCustomComponentV1"] > iframe {
+        height: 606px !important;
+      }
+      @media (max-width: 768px) {
+        iframe[title="streamlit_components.v1.components.html"],
+        div[data-testid="stCustomComponentV1"] > iframe {
+          height: 490px !important;
+        }
+      }
+      @media (max-width: 480px) {
+        iframe[title="streamlit_components.v1.components.html"],
+        div[data-testid="stCustomComponentV1"] > iframe {
+          height: 450px !important;
+        }
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+components.html(full_page_html, height=606, scrolling=False)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
