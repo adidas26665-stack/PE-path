@@ -958,9 +958,16 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# 圖表高度只在這裡決定一次，iframe 使用同一數值，避免手機版留白
+try:
+    user_agent = st.context.headers.get("User-Agent", "")
+except Exception:
+    user_agent = ""
+chart_height = 460 if "Mobi" in user_agent else 600
+
 fig.update_layout(
     title=None,
-    autosize=True,
+    height=chart_height,
     hovermode="x unified",
     dragmode=False,
     legend=dict(
@@ -1044,13 +1051,7 @@ page_template = """<!DOCTYPE html>
   html, body { margin:0; padding:0; overflow:hidden; background:transparent; width:100%;
     -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
   #chart-wrap { position:relative; width:100%; }
-  #pe-river-chart { position:relative; width:100% !important; height:600px; }
-  @media (max-width: 768px) {
-    #pe-river-chart { height: 480px; }
-  }
-  @media (max-width: 480px) {
-    #pe-river-chart { height: 440px; }
-  }
+  #pe-river-chart { position:relative; width:100% !important; }
   #zoom-bar {
     position:absolute; left:50%; transform:translateX(-50%);
     z-index:30; display:flex; align-items:center; gap:8px;
@@ -1097,23 +1098,6 @@ page_template = """<!DOCTYPE html>
   const FREQ = "__FREQ__";
   const LONG_PRESS_MS = 250, TOLERANCE = 10;
 
-  function getTargetHeight() {
-    const w = window.innerWidth || document.documentElement.clientWidth || 800;
-    if (w <= 480) return 440;
-    if (w <= 768) return 480;
-    return 600;
-  }
-
-  function syncFrameHeight(h) {
-    try {
-      window.parent.postMessage({
-        isStreamlitMessage: true,
-        type: "streamlit:setFrameHeight",
-        height: h + 6
-      }, "*");
-    } catch (e) {}
-  }
-
   function init() {
     const gd = document.getElementById("pe-river-chart");
     const zoomBar = document.getElementById("zoom-bar");
@@ -1146,25 +1130,24 @@ page_template = """<!DOCTYPE html>
         if (row[5] !== null && row[5] > maxV) maxV = row[5];
       }
 
-      const update = {
-        "xaxis.range": [startDate, endDate],
-        "xaxis2.range": [startDate, endDate]
-      };
+      const update = {};
       if (startIdx === 0) {
-        update["xaxis.autorange"] = true;
-        update["xaxis2.autorange"] = true;
-        update["yaxis.autorange"] = true;
-        update["yaxis2.autorange"] = true;
+        ["xaxis", "xaxis2", "yaxis", "yaxis2"].forEach(function (axis) {
+          update[axis + ".autorange"] = true;
+        });
       } else {
+        const half = { "日": 0.6, "周": 4, "月": 16 }[FREQ] * 86400000;
+        const shift = function (d, ms) {
+          return new Date(Date.parse(d) + ms).toISOString().slice(0, 19).replace("T", " ");
+        };
+        const range = [shift(startDate, -half), shift(endDate, half)];
+        update["xaxis.range"] = range;
+        update["xaxis2.range"] = range;
         if (isFinite(minP) && isFinite(maxP)) {
           const pad = (maxP - minP) * 0.08 || maxP * 0.05 || 1;
           update["yaxis.range"] = [minP - pad, maxP + pad];
-          update["yaxis.autorange"] = false;
         }
-        if (maxV > 0) {
-          update["yaxis2.range"] = [0, maxV * 1.15];
-          update["yaxis2.autorange"] = false;
-        }
+        if (maxV > 0) update["yaxis2.range"] = [0, maxV * 1.15];
       }
       Plotly.relayout(gd, update);
     }
@@ -1209,34 +1192,20 @@ page_template = """<!DOCTYPE html>
       }
     }
 
-    function resizeChart() {
-      const h = getTargetHeight();
-      gd.style.height = h + "px";
-      Plotly.relayout(gd, { height: h, width: gd.clientWidth || window.innerWidth }).then(function () {
-        placeOverlays();
-        syncFrameHeight(h);
-      });
-    }
-
     placeOverlays();
-    resizeChart();
     gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); });
-    window.addEventListener("resize", function () {
-      clearTimeout(window.__peResizeTimer);
-      window.__peResizeTimer = setTimeout(resizeChart, 120);
-    });
 
     function show() {
       const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis;
       const px = lastX - layer.getBoundingClientRect().left;
       if (!xs) xs = DATA.map(function (row) { return xa.l2p(xa.d2l(row[0])); });
       if (!xs.length) return;
-      let lo = 0, hi = xs.length - 1;
+      let lo = startIdx, hi = xs.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
         if (xs[mid] < px) lo = mid + 1; else hi = mid;
       }
-      if (lo > 0 && px - xs[lo - 1] < xs[lo] - px) lo--;
+      if (lo > startIdx && px - xs[lo - 1] < xs[lo] - px) lo--;
       const best = DATA[lo], bx = xs[lo];
       vline.style.left = dot.style.left = bx + "px";
       dot.style.top = ya.l2p(best[1]) + "px";
@@ -1305,37 +1274,7 @@ full_page_html = (
     .replace("__FREQ__", freq_label)
 )
 
-st.markdown(
-    """
-    <style>
-      /* 直接用屬性選擇器與通用類別鎖定 components.html 產生的 iframe */
-      iframe[height="606"],
-      .stHtml iframe,
-      div[data-testid="stElementContainer"] iframe {
-        height: 606px !important;
-        min-height: 0 !important;
-        display: block;
-      }
-      @media (max-width: 768px) {
-        iframe[height="606"],
-        .stHtml iframe,
-        div[data-testid="stElementContainer"] iframe {
-          height: 486px !important;
-        }
-      }
-      @media (max-width: 480px) {
-        iframe[height="606"],
-        .stHtml iframe,
-        div[data-testid="stElementContainer"] iframe {
-          height: 446px !important;
-        }
-      }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-components.html(full_page_html, height=606, scrolling=False)
+components.html(full_page_html, height=chart_height + 6, scrolling=False)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
