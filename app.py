@@ -235,6 +235,7 @@ def _make_api() -> DataLoader:
         api.login_by_token(api_token=token)
     return api
 
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def _fetch_tw_stock_list_raw() -> pd.DataFrame:
     """取得台股清單（僅保留一般 4 碼普通股，排除權證、ETF、債券、期貨、特別股等）。"""
@@ -587,7 +588,8 @@ with st.sidebar:
         width=0,
     )
 
-    years = st.slider("檢視年數", min_value=2, max_value=10, value=5)
+    # 2. 修改為 1~10 年，預設顯示 2 年
+    years = st.slider("檢視年數", min_value=1, max_value=10, value=2)
     band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
     run_btn = st.button(
         "產生河流圖",
@@ -671,10 +673,11 @@ with ctrl_col3:
     )
 
 with ctrl_col4:
+    # 3. 預設顯示「依歷史分位數」
     multiple_mode = st.radio(
         "河流倍數模式",
         ["自訂倍數", "依歷史分位數"],
-        index=0,
+        index=1,
         horizontal=True,
     )
 
@@ -858,8 +861,8 @@ fig = make_subplots(
     rows=2,
     cols=1,
     shared_xaxes=True,
-    vertical_spacing=0.04,
-    row_heights=[0.74, 0.26],
+    vertical_spacing=0.10,  # 預留河流圖與成交量中間的空間給縮放按鍵
+    row_heights=[0.72, 0.28],
 )
 
 colors = [
@@ -959,6 +962,7 @@ st.markdown(
 
 fig.update_layout(
     title=None,
+    autosize=True,
     hovermode="x unified",
     dragmode=False,
     legend=dict(
@@ -968,13 +972,11 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=38, r=4, t=14, b=68),
-    height=620,
+    margin=dict(l=38, r=4, t=12, b=64),
 )
 
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
 if freq_label == "日":
-    # 移除週末與休市日的空白，讓 K 棒連續
     days = pd.DatetimeIndex(plot_df["date"]).normalize()
     closed = pd.date_range(days.min(), days.max()).difference(days)
     fig.update_xaxes(rangebreaks=[dict(values=closed.strftime("%Y-%m-%d").tolist())])
@@ -1006,7 +1008,8 @@ chart_html = fig.to_html(
     div_id="pe-river-chart",
 )
 
-# 手機長按用資料：[日期, 收盤價, TTM EPS, 漲跌, 漲跌幅%, 成交量(張), PE倍率]
+# 手機長按與縮放 Y 軸自適應資料：
+# [日期, 收盤價, TTM EPS, 漲跌, 漲跌幅%, 成交量(張), PE倍率, 最低價, 最高價]
 touch_data = json.dumps(
     [
         [
@@ -1017,8 +1020,10 @@ touch_data = json.dumps(
             None if pd.isna(cp) else round(float(cp), 2),
             None if pd.isna(v) else int(round(float(v))),
             None if pd.isna(p) else round(float(p), 1),
+            None if pd.isna(lo) else round(float(lo), 2),
+            None if pd.isna(hi) else round(float(hi), 2),
         ]
-        for d, c, e, ch, cp, v, p in zip(
+        for d, c, e, ch, cp, v, p, lo, hi in zip(
             plot_df["date"],
             plot_df["Close"],
             plot_df["eps_ttm"],
@@ -1026,6 +1031,8 @@ touch_data = json.dumps(
             plot_df["chg_pct"],
             plot_df["Volume"],
             plot_df["pe"],
+            plot_df["Low"],
+            plot_df["High"],
         )
     ]
 )
@@ -1036,9 +1043,34 @@ page_template = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
-  html, body { margin:0; padding:0; overflow:hidden; background:transparent;
+  html, body { margin:0; padding:0; overflow:hidden; background:transparent; width:100%;
     -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
-  #pe-river-chart { position:relative; width:100% !important; height:620px !important; }
+  #chart-wrap { position:relative; width:100%; }
+  #pe-river-chart { position:relative; width:100% !important; height:600px; }
+  @media (max-width: 768px) {
+    #pe-river-chart { height: 480px; }
+  }
+  @media (max-width: 480px) {
+    #pe-river-chart { height: 440px; }
+  }
+  #zoom-bar {
+    position:absolute; left:50%; transform:translateX(-50%);
+    z-index:30; display:flex; align-items:center; gap:8px;
+    padding:2px 6px; border-radius:16px;
+    background:rgba(255,255,255,0.88);
+    border:1px solid rgba(120,120,120,0.28);
+    backdrop-filter:blur(4px);
+    box-shadow:0 1px 4px rgba(0,0,0,0.08);
+  }
+  #zoom-bar button {
+    border:none; background:transparent; color:#222;
+    font:600 12px/1 sans-serif; padding:5px 9px;
+    border-radius:12px; cursor:pointer;
+    -webkit-tap-highlight-color:transparent;
+    white-space:nowrap;
+  }
+  #zoom-bar button:hover { background:rgba(0,0,0,0.08); }
+  #zoom-bar button:active { background:rgba(0,0,0,0.16); }
   #touch-layer { display:none; position:absolute; z-index:20; touch-action:pan-y;
     -webkit-tap-highlight-color:transparent; }
   @media (pointer: coarse) { #touch-layer { display:block; } }
@@ -1053,15 +1085,45 @@ page_template = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-__CHART__
+<div id="chart-wrap">
+  __CHART__
+  <div id="zoom-bar" style="display:none;">
+    <button id="btn-zoom-in" type="button" title="以最右側為基準放大">＋ 放大</button>
+    <button id="btn-zoom-out" type="button" title="以最右側為基準縮小">－ 縮小</button>
+    <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
+  </div>
+</div>
 <script>
 (function () {
   const DATA = __DATA__;
   const FREQ = "__FREQ__";
   const LONG_PRESS_MS = 250, TOLERANCE = 10;
 
+  // 依據螢幕寬度回傳合適的圖表高度，並通知 Streamlit iframe 同步調整高度
+  function getTargetHeight() {
+    const w = window.innerWidth || document.documentElement.clientWidth || 800;
+    if (w <= 480) return 440;
+    if (w <= 768) return 480;
+    return 600;
+  }
+
+  function syncFrameHeight(h) {
+    try {
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:setFrameHeight",
+        height: h + 6
+      }, "*");
+    } catch (e) {}
+  }
+
   function init() {
     const gd = document.getElementById("pe-river-chart");
+    const zoomBar = document.getElementById("zoom-bar");
+    const btnIn = document.getElementById("btn-zoom-in");
+    const btnOut = document.getElementById("btn-zoom-out");
+    const btnReset = document.getElementById("btn-zoom-reset");
+
     if (!gd || !gd._fullLayout || !gd._fullLayout.xaxis) return setTimeout(init, 80);
 
     const layer = document.createElement("div");
@@ -1071,28 +1133,110 @@ __CHART__
     const [vline, dot, tip] = layer.children;
     let timer = null, active = false, x0 = 0, y0 = 0, lastX = 0, xs = null;
 
-    function place() {
+    // 縮放狀態：記錄目前顯示的資料起點索引（終點固定為最新一筆 DATA.length - 1）
+    const total = DATA.length;
+    let startIdx = 0;
+
+    function applyZoomRange() {
+      if (total < 2) return;
+      const startDate = DATA[startIdx][0];
+      const endDate = DATA[total - 1][0];
+
+      // 依目前可視範圍動態計算價格與成交量 Y 軸範圍
+      let minP = Infinity, maxP = -Infinity, maxV = 0;
+      for (let i = startIdx; i < total; i++) {
+        const row = DATA[i];
+        if (row[7] !== null && row[7] < minP) minP = row[7];
+        if (row[8] !== null && row[8] > maxP) maxP = row[8];
+        if (row[5] !== null && row[5] > maxV) maxV = row[5];
+      }
+
+      const update = {
+        "xaxis.range": [startDate, endDate],
+        "xaxis2.range": [startDate, endDate]
+      };
+      if (startIdx === 0) {
+        update["xaxis.autorange"] = true;
+        update["xaxis2.autorange"] = true;
+        update["yaxis.autorange"] = true;
+        update["yaxis2.autorange"] = true;
+      } else {
+        if (isFinite(minP) && isFinite(maxP)) {
+          const pad = (maxP - minP) * 0.08 || maxP * 0.05 || 1;
+          update["yaxis.range"] = [minP - pad, maxP + pad];
+          update["yaxis.autorange"] = false;
+        }
+        if (maxV > 0) {
+          update["yaxis2.range"] = [0, maxV * 1.15];
+          update["yaxis2.autorange"] = false;
+        }
+      }
+      Plotly.relayout(gd, update);
+    }
+
+    btnIn.addEventListener("click", function () {
+      const visible = total - startIdx;
+      const nextVisible = Math.max(10, Math.round(visible * 0.65));
+      startIdx = Math.max(0, total - nextVisible);
+      applyZoomRange();
+    });
+
+    btnOut.addEventListener("click", function () {
+      const visible = total - startIdx;
+      const nextVisible = Math.min(total, Math.round(visible / 0.65));
+      startIdx = Math.max(0, total - nextVisible);
+      applyZoomRange();
+    });
+
+    btnReset.addEventListener("click", function () {
+      startIdx = 0;
+      applyZoomRange();
+    });
+
+    function placeOverlays() {
       const xa = gd._fullLayout.xaxis;
       const ya = gd._fullLayout.yaxis;
       const ya2 = gd._fullLayout.yaxis2;
       const top = ya._offset;
       const bottom = ya2 ? (ya2._offset + ya2._length) : (ya._offset + ya._length);
+
       Object.assign(layer.style, {
         left: xa._offset + "px",
         top: top + "px",
         width: xa._length + "px",
         height: (bottom - top) + "px"
       });
+
+      // 將縮放按鈕列精準置於河流圖底部與成交量頂部中間
+      if (ya2) {
+        const gapMid = (ya._offset + ya._length + ya2._offset) / 2;
+        zoomBar.style.top = Math.round(gapMid - (zoomBar.offsetHeight / 2 || 13)) + "px";
+        zoomBar.style.display = "flex";
+      }
     }
-    place();
-    gd.on("plotly_afterplot", function () { xs = null; place(); });
+
+    function resizeChart() {
+      const h = getTargetHeight();
+      gd.style.height = h + "px";
+      Plotly.relayout(gd, { height: h, width: gd.clientWidth || window.innerWidth }).then(function () {
+        placeOverlays();
+        syncFrameHeight(h);
+      });
+    }
+
+    placeOverlays();
+    resizeChart();
+    gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); });
+    window.addEventListener("resize", function () {
+      clearTimeout(window.__peResizeTimer);
+      window.__peResizeTimer = setTimeout(resizeChart, 120);
+    });
 
     function show() {
       const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis;
       const px = lastX - layer.getBoundingClientRect().left;
       if (!xs) xs = DATA.map(function (row) { return xa.l2p(xa.d2l(row[0])); });
       if (!xs.length) return;
-      // 二分搜尋最接近手指的 K 棒
       let lo = 0, hi = xs.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
@@ -1167,7 +1311,7 @@ full_page_html = (
     .replace("__FREQ__", freq_label)
 )
 
-components.html(full_page_html, height=640, scrolling=False)
+components.html(full_page_html, height=620, scrolling=False)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
