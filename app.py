@@ -189,7 +189,7 @@ def fetch_tw_stock_list() -> pd.DataFrame:
 
             # 3. 排除名稱中明顯屬於 ETF、債券、期貨、權證、特別股的標的
             mask &= ~df_info["stock_name"].str.contains(
-                "ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\\d+|售\\d+|展\\d+",
+                r"ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\d+|售\d+|展\d+",
                 case=False,
                 na=False,
             )
@@ -322,7 +322,7 @@ with st.sidebar:
             options=stock_options,
             index=default_idx,
             placeholder="輸入代號或中文關鍵字（如：南、2330）",
-            help="點選輸入框會自動清空舊內容，輸入任一字或代號即可即時篩選台股。",
+            help="點選輸入框會自動全選舊內容，直接打字即可覆蓋並即時篩選。",
         )
     else:
         selected_stock = st.text_input(
@@ -331,39 +331,31 @@ with st.sidebar:
             help="台股清單暫時無法載入，請直接輸入股票代號。",
         ).strip()
 
-    # 注入 JS：當使用者再次點選「台股搜尋」輸入框時，自動清空舊內容
+    # 僅在點擊時全選（不強制清空），避免干擾正常打字輸入
     components.html(
         """
         <script>
           (function () {
             const doc = window.parent.document;
-            function attachAutoClear() {
+            function attachSelectOnClick() {
               const sidebar = doc.querySelector('[data-testid="stSidebar"]');
               if (!sidebar) {
-                setTimeout(attachAutoClear, 200);
+                setTimeout(attachSelectOnClick, 250);
                 return;
               }
               const inputs = sidebar.querySelectorAll('div[data-baseweb="select"] input, input[type="text"]');
               inputs.forEach(function (inp) {
-                if (inp.dataset.autoClearAttached) return;
-                inp.dataset.autoClearAttached = "true";
-                inp.addEventListener("focus", function () {
-                  setTimeout(function () {
-                    const nativeSetter = Object.getOwnPropertyDescriptor(
-                      window.HTMLInputElement.prototype,
-                      "value"
-                    ).set;
-                    nativeSetter.call(inp, "");
-                    inp.dispatchEvent(new Event("input", { bubbles: true }));
-                  }, 10);
-                });
+                if (inp.dataset.selectOnClickAttached) return;
+                inp.dataset.selectOnClickAttached = "true";
                 inp.addEventListener("click", function () {
-                  inp.select();
+                  setTimeout(function () {
+                    inp.select();
+                  }, 10);
                 });
               });
             }
-            attachAutoClear();
-            setInterval(attachAutoClear, 800);
+            attachSelectOnClick();
+            setInterval(attachSelectOnClick, 1000);
           })();
         </script>
         """,
@@ -382,7 +374,7 @@ with st.sidebar:
 # 僅在按下按鈕時更新查詢條件，避免打字篩選時重複呼叫 FinMind API
 if run_btn:
     st.session_state["query"] = {
-        "selected": selected_stock,
+        "selected": selected_stock or "",
         "years": years,
         "band_count": band_count,
     }
@@ -393,7 +385,7 @@ if not query:
     st.info("請在左側「台股搜尋」輸入代號或中文關鍵字並點選股票，再按「產生河流圖」。")
     st.stop()
 
-selected = query["selected"].strip()
+selected = (query.get("selected") or "").strip()
 years = query["years"]
 band_count = query["band_count"]
 
