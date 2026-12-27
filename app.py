@@ -945,7 +945,7 @@ chart_html = fig.to_html(
     div_id="pe-river-chart",
 )
 
-# 手機長按用的資料直接由 Python 傳給 JS（日期、收盤價、近4季ESP、倍率）
+# 手機長按用的資料直接由 Python 傳給 JS（日期、收盤價、近4季EPS、倍率）
 touch_data = json.dumps(
     [
         [
