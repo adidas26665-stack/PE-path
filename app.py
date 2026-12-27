@@ -1,6 +1,9 @@
 """台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖、虧損期間標示與 EPS 季增/年增）。"""
 
+import inspect
 import json
+import os
+import traceback
 from datetime import date
 from html import escape as html_escape
 from dateutil.relativedelta import relativedelta
@@ -455,6 +458,38 @@ def find_loss_intervals(
     return intervals
 
 
+def _format_event_error(
+    label: str,
+    fn,
+    exc: Exception,
+    df_cols: list[str] | None = None,
+) -> str:
+    """組合事件抓取錯誤訊息；附上完整例外內容，遇 TypeError 時一併附上 FinMind 版本、參數簽名、回傳欄位與錯誤位置。"""
+    msg = f"{label}抓取失敗（{type(exc).__name__}: {exc}）"
+    if isinstance(exc, TypeError):
+        try:
+            import importlib.metadata
+
+            fm_ver = importlib.metadata.version("FinMind")
+        except Exception:
+            fm_ver = "未知"
+        try:
+            sig = str(inspect.signature(fn)) if fn is not None else "無法讀取"
+        except Exception:
+            sig = "無法讀取"
+        tb_lines = [
+            f"{os.path.basename(frame.filename)}:{frame.lineno} ({frame.name}) -> {frame.line or ''}"
+            for frame in traceback.extract_tb(exc.__traceback__)[-4:]
+        ]
+        msg += f"\n  FinMind 版本：{fm_ver}"
+        msg += f"\n  參數簽名：{sig}"
+        if df_cols is not None:
+            msg += f"\n  回傳欄位：{df_cols}"
+        if tb_lines:
+            msg += "\n  錯誤位置：\n    " + "\n    ".join(tb_lines)
+    return msg
+
+
 # --------------------------- 台股資料抓取 ---------------------------
 
 def _make_api() -> DataLoader:
@@ -544,14 +579,21 @@ def fetch_share_adjustment_events(
     stock_id: str,
     start_date: str,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """安全抓取配股、股票分割、減資等事件，並回傳異常訊息避免靜默吞錯。"""
+    """安全抓取配股、股票分割、減資等事件，並回傳詳細異常訊息以便診斷。"""
     records = []
     warnings: list[str] = []
 
+    div_fn = getattr(api, "taiwan_stock_dividend", None)
+    div_cols: list[str] | None = None
     try:
-        df_div = api.taiwan_stock_dividend(
+        df_div = div_fn(
             stock_id=stock_id,
             start_date=start_date,
+        )
+        div_cols = (
+            [str(c) for c in df_div.columns]
+            if isinstance(df_div, pd.DataFrame)
+            else [f"非DataFrame({type(df_div).__name__})"]
         )
         if df_div is not None and not df_div.empty:
             for row in df_div.itertuples():
@@ -582,13 +624,20 @@ def fetch_share_adjustment_events(
                         }
                     )
     except Exception as exc:
-        warnings.append(f"配股事件抓取失敗（{type(exc).__name__}）")
+        warnings.append(_format_event_error("配股事件", div_fn, exc, div_cols))
 
     if hasattr(api, "taiwan_stock_split_price"):
+        split_fn = api.taiwan_stock_split_price
+        split_cols: list[str] | None = None
         try:
-            df_split = api.taiwan_stock_split_price(
+            df_split = split_fn(
                 stock_id=stock_id,
                 start_date=start_date,
+            )
+            split_cols = (
+                [str(c) for c in df_split.columns]
+                if isinstance(df_split, pd.DataFrame)
+                else [f"非DataFrame({type(df_split).__name__})"]
             )
             if df_split is not None and not df_split.empty:
                 for row in df_split.itertuples():
@@ -616,13 +665,20 @@ def fetch_share_adjustment_events(
                                 }
                             )
         except Exception as exc:
-            warnings.append(f"股票分割事件抓取失敗（{type(exc).__name__}）")
+            warnings.append(_format_event_error("股票分割事件", split_fn, exc, split_cols))
 
     if hasattr(api, "taiwan_stock_capital_reduction_reference_price"):
+        red_fn = api.taiwan_stock_capital_reduction_reference_price
+        red_cols: list[str] | None = None
         try:
-            df_red = api.taiwan_stock_capital_reduction_reference_price(
+            df_red = red_fn(
                 stock_id=stock_id,
                 start_date=start_date,
+            )
+            red_cols = (
+                [str(c) for c in df_red.columns]
+                if isinstance(df_red, pd.DataFrame)
+                else [f"非DataFrame({type(df_red).__name__})"]
             )
             if df_red is not None and not df_red.empty:
                 for row in df_red.itertuples():
@@ -674,7 +730,7 @@ def fetch_share_adjustment_events(
                                     }
                                 )
         except Exception as exc:
-            warnings.append(f"減資事件抓取失敗（{type(exc).__name__}）")
+            warnings.append(_format_event_error("減資事件", red_fn, exc, red_cols))
 
     if not records:
         return pd.DataFrame(columns=["date", "type", "factor", "apply_auto"]), warnings
@@ -957,10 +1013,8 @@ if err:
     st.stop()
 
 if event_warnings:
-    st.warning(
-        "⚠️ 股本變動事件抓取未完全成功（可能受限於 FinMind 額度或暫時連線異常），還原結果可能不完整："
-        + "；".join(event_warnings)
-    )
+    st.warning("⚠️ 股本變動事件抓取未完全成功，還原結果可能不完整，詳細錯誤如下：")
+    st.code("\n\n".join(event_warnings), language="text")
 
 if df_eps_raw is None or df_eps_raw.empty:
     st.error("沒有可用的 EPS 資料。")
@@ -1553,7 +1607,7 @@ page_template = """<!DOCTYPE html>
   function syncTheme() {
     try {
       const bg = window.parent.getComputedStyle(window.parent.document.body).backgroundColor;
-      const m = bg && bg.match(/\d+/g);
+      const m = bg && bg.match(/\\d+/g);
       if (m && m.length >= 3) {
         const lum = 0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2]);
         const isDark = lum < 128;
