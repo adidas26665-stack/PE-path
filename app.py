@@ -465,7 +465,7 @@ metrics_html = f"""
     <div class="metric-value">{curr_eps:.2f} 元</div>
   </div>
   <div class="metric-card">
-    <div class="metric-label">最新本益比（PE）</div>
+    <div class="metric-label">最新本益比 PE</div>
     <div class="metric-value">{pe_label}</div>
   </div>
   <div class="metric-card">
