@@ -442,14 +442,14 @@ metrics_html = f"""
     padding: 10px 12px;
   }}
   .metric-label {{
-    font-size: 2.0rem;
+    font-size: 1.2rem;
     font-weight: 600;
     color: inherit;
     margin-bottom: 4px;
     line-height: 1.3;
   }}
   .metric-value {{
-    font-size: 0.9rem;
+    font-size: 1.1rem;
     font-weight: 500;
     opacity: 0.85;
     line-height: 1.3;
