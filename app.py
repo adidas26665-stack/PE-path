@@ -966,11 +966,11 @@ fig.update_layout(
     legend=dict(
         orientation="h",
         yanchor="top",
-        y=-0.10,
+        y=-0.12,
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=38, r=4, t=12, b=64),
+    margin=dict(l=38, r=4, t=10, b=48),
 )
 
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
@@ -1308,20 +1308,26 @@ full_page_html = (
 st.markdown(
     """
     <style>
-      iframe[title="streamlit_components.v1.components.html"],
-      div[data-testid="stCustomComponentV1"] > iframe {
+      /* 直接用屬性選擇器與通用類別鎖定 components.html 產生的 iframe */
+      iframe[height="606"],
+      .stHtml iframe,
+      div[data-testid="stElementContainer"] iframe {
         height: 606px !important;
+        min-height: 0 !important;
+        display: block;
       }
       @media (max-width: 768px) {
-        iframe[title="streamlit_components.v1.components.html"],
-        div[data-testid="stCustomComponentV1"] > iframe {
-          height: 490px !important;
+        iframe[height="606"],
+        .stHtml iframe,
+        div[data-testid="stElementContainer"] iframe {
+          height: 486px !important;
         }
       }
       @media (max-width: 480px) {
-        iframe[title="streamlit_components.v1.components.html"],
-        div[data-testid="stCustomComponentV1"] > iframe {
-          height: 450px !important;
+        iframe[height="606"],
+        .stHtml iframe,
+        div[data-testid="stElementContainer"] iframe {
+          height: 446px !important;
         }
       }
     </style>
