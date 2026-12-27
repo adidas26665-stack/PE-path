@@ -1289,35 +1289,6 @@ if not df_events.empty:
             use_container_width=True,
             hide_index=True,
         )
-
-with st.expander("📋 財報(EPS=每股獲利)"):
-    if enable_adj and not df_events.empty:
-        show_df = df_eps_ttm[
-            ["quarter_key", "eps", "eps_ttm", "eps_raw", "date", "available_date"]
-        ].copy()
-        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-        show_df.columns = [
-            "季度",
-            "還原單季EPS",
-            "近四季EPS",
-            "原始單季EPS",
-            "財報期間截止日",
-            "保守估計可取得日",
-        ]
-    else:
-        show_df = df_eps_ttm[
-            ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
-        ].copy()
-        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-        show_df.columns = [
-            "季度",
-            "單季EPS",
-            "近四季EPS",
-            "財報期間截止日",
-            "保守估計可取得日",
-        ]
 with st.expander("📋 財報(EPS=每股獲利)"):
     # 只保留表格右上角的「眼睛（顯示/隱藏欄位）」按鈕，隱藏搜尋、下載、全螢幕等其餘按鈕
     st.markdown(
