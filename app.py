@@ -864,6 +864,16 @@ for i, multiple in enumerate(multiples):
         )
     )
 
+# 準備提示框字串（處理缺值避免顯示 nan）
+eps_texts = [
+    f"{e:.2f} 元" if pd.notna(e) and np.isfinite(e) else "—"
+    for e in plot_df["eps_ttm"]
+]
+pe_texts = [
+    f"{p:.1f}x" if pd.notna(p) and np.isfinite(p) else "—"
+    for p in plot_df["pe"]
+]
+
 fig.add_trace(
     go.Scatter(
         x=plot_df["date"],
@@ -871,8 +881,13 @@ fig.add_trace(
         mode="lines+markers" if freq_label == "年" else "lines",
         name="收盤價",
         line=dict(color="#111111", width=2.2),
-        customdata=plot_df["eps_ttm"].to_numpy(),
-        hovertemplate="收盤價：%{y:.2f} 元<br>TTM EPS：%{customdata:.2f} 元<extra></extra>",
+        customdata=list(zip(eps_texts, pe_texts)),
+        hovertemplate=(
+            "收盤價：%{y:.2f} 元<br>"
+            "近4季ESP：%{customdata[0]}<br>"
+            "倍率：%{customdata[1]}"
+            "<extra></extra>"
+        ),
     )
 )
 
@@ -930,13 +945,18 @@ chart_html = fig.to_html(
     div_id="pe-river-chart",
 )
 
-# 手機長按用的資料直接由 Python 傳給 JS（避免讀到 Plotly 編碼過的陣列）
+# 手機長按用的資料直接由 Python 傳給 JS（日期、收盤價、近4季ESP、倍率）
 touch_data = json.dumps(
     [
-        [d.strftime("%Y-%m-%d"),
-         None if pd.isna(c) else round(float(c), 2),
-         None if pd.isna(e) else round(float(e), 2)]
-        for d, c, e in zip(plot_df["date"], plot_df["Close"], plot_df["eps_ttm"])
+        [
+            d.strftime("%Y-%m-%d"),
+            None if pd.isna(c) else round(float(c), 2),
+            None if pd.isna(e) else round(float(e), 2),
+            None if pd.isna(p) or not np.isfinite(p) else round(float(p), 1),
+        ]
+        for d, c, e, p in zip(
+            plot_df["date"], plot_df["Close"], plot_df["eps_ttm"], plot_df["pe"]
+        )
     ]
 )
 
@@ -999,8 +1019,9 @@ __CHART__
       if (!best) return;
       vline.style.left = dot.style.left = bx + "px";
       dot.style.top = ya.l2p(best[1]) + "px";
-      tip.innerHTML = "<b>" + best[0] + "</b><br>收盤價：" + best[1].toFixed(2) + " 元<br>TTM EPS：" +
-        (best[2] === null ? "—" : best[2].toFixed(2) + " 元");
+      tip.innerHTML = "<b>" + best[0] + "</b><br>收盤價：" + best[1].toFixed(2) + " 元<br>近4季ESP：" +
+        (best[2] === null ? "—" : best[2].toFixed(2) + " 元") + "<br>倍率：" +
+        (best[3] === null ? "—" : best[3].toFixed(1) + "x");
       vline.style.display = dot.style.display = tip.style.display = "block";
       // 提示框放在手指的另一側，避免被擋住
       tip.style.left = Math.max(0, bx > xa._length / 2 ? bx - tip.offsetWidth - 12 : bx + 12) + "px";
