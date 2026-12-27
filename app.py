@@ -114,24 +114,15 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
 
 
 def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
-    """依據選擇的週期（日 / 周 / 年）轉換繪圖資料。"""
+    """
+    依據選擇的週期（日 / 周 / 年）取每期最後一個交易日。
+    保留實際交易日期，避免尚未結束的週或年被標成未來日期。
+    """
     if freq_label == "日":
         return df.copy()
 
-    # pandas 2.x 使用 YE；較舊版本使用 Y。
-    if freq_label == "周":
-        rule = "W-FRI"
-    else:
-        major_minor = tuple(int(part) for part in pd.__version__.split(".")[:2])
-        rule = "YE" if major_minor >= (2, 2) else "Y"
-
-    return (
-        df.set_index("date")
-        .resample(rule)
-        .agg({"Close": "last", "eps_ttm": "last"})
-        .dropna(subset=["Close", "eps_ttm"])
-        .reset_index()
-    )
+    periods = df["date"].dt.to_period("W-FRI" if freq_label == "周" else "Y")
+    return df.groupby(periods).tail(1).reset_index(drop=True)
 
 
 def apply_smooth_eps(
@@ -157,52 +148,60 @@ def apply_smooth_eps(
         .bfill()
         .reindex(result["date"])
     )
-    result["eps_ttm_plot"] = eps_interp.values
+    # 沒有有效 TTM 的日期（缺季、資料過期）維持空白，不用內插值補上。
+    result["eps_ttm_plot"] = np.where(
+        result["eps_ttm"].notna(), eps_interp.to_numpy(), np.nan
+    )
     return result
 
 
 # --------------------------- 台股資料抓取 ---------------------------
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_tw_stock_list() -> pd.DataFrame:
+def _fetch_tw_stock_list_raw() -> pd.DataFrame:
     """取得台股清單（僅保留一般 4 碼普通股，排除權證、ETF、債券、期貨、特別股等）。"""
+    api = DataLoader()
+    df_info = api.taiwan_stock_info()
+    if df_info is None or df_info.empty:
+        raise ValueError("台股清單為空")
+    df_info = df_info.copy()
+    df_info["stock_id"] = df_info["stock_id"].astype(str).str.strip()
+    df_info["stock_name"] = df_info["stock_name"].astype(str).str.strip()
+
+    # 1. 只保留純 4 碼數字的普通股（自動排除 710534 權證、00xxx ETF、00679B 債券、2881A 特別股等）
+    mask = df_info["stock_id"].str.match(r"^\d{4}$")
+    mask &= ~df_info["stock_id"].str.startswith("00")
+
+    # 2. 若有產業別欄位，進一步排除非個股類別
+    if "industry_category" in df_info.columns:
+        cat = df_info["industry_category"].astype(str)
+        mask &= ~cat.str.contains(
+            "ETF|ETN|指數|受益證券|存託憑證|大盤|權證|債券",
+            case=False,
+            na=False,
+        )
+
+    # 3. 排除名稱中明顯屬於 ETF、債券、期貨、權證、特別股的標的
+    mask &= ~df_info["stock_name"].str.contains(
+        r"ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\d+|售\d+|展\d+",
+        case=False,
+        na=False,
+    )
+
+    return (
+        df_info.loc[mask, ["stock_id", "stock_name"]]
+        .drop_duplicates("stock_id", keep="first")
+        .sort_values("stock_id")
+        .reset_index(drop=True)
+    )
+
+
+def fetch_tw_stock_list() -> pd.DataFrame:
+    """包裝快取函式；抓取失敗時回傳空清單，且下次執行會重試。"""
     try:
-        api = DataLoader()
-        df_info = api.taiwan_stock_info()
-        if df_info is not None and not df_info.empty:
-            df_info = df_info.copy()
-            df_info["stock_id"] = df_info["stock_id"].astype(str).str.strip()
-            df_info["stock_name"] = df_info["stock_name"].astype(str).str.strip()
-
-            # 1. 只保留純 4 碼數字的普通股（自動排除 710534 權證、00xxx ETF、00679B 債券、2881A 特別股等）
-            mask = df_info["stock_id"].str.match(r"^\d{4}$")
-            mask &= ~df_info["stock_id"].str.startswith("00")
-
-            # 2. 若有產業別欄位，進一步排除非個股類別
-            if "industry_category" in df_info.columns:
-                cat = df_info["industry_category"].astype(str)
-                mask &= ~cat.str.contains(
-                    "ETF|ETN|指數|受益證券|存託憑證|大盤|權證|債券",
-                    case=False,
-                    na=False,
-                )
-
-            # 3. 排除名稱中明顯屬於 ETF、債券、期貨、權證、特別股的標的
-            mask &= ~df_info["stock_name"].str.contains(
-                r"ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\d+|售\d+|展\d+",
-                case=False,
-                na=False,
-            )
-
-            return (
-                df_info.loc[mask, ["stock_id", "stock_name"]]
-                .drop_duplicates("stock_id", keep="first")
-                .sort_values("stock_id")
-                .reset_index(drop=True)
-            )
+        return _fetch_tw_stock_list_raw()
     except Exception:
-        pass
-    return pd.DataFrame(columns=["stock_id", "stock_name"])
+        return pd.DataFrame(columns=["stock_id", "stock_name"])
 
 
 def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
@@ -224,7 +223,7 @@ def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
         if not exact.empty:
             return str(exact.iloc[0]["stock_id"]), str(exact.iloc[0]["stock_name"])
         matches = df_info.loc[
-            df_info["stock_name"].str.contains(kw, case=False, na=False)
+            df_info["stock_name"].str.contains(kw, case=False, na=False, regex=False)
         ]
         if not matches.empty:
             return str(matches.iloc[0]["stock_id"]), str(matches.iloc[0]["stock_name"])
@@ -426,15 +425,19 @@ if df_eps_ttm.empty:
     st.stop()
 
 # 用「保守估計的財報可取得日」對齊股價，而非財報期間截止日。
+# tolerance：正常申報間隔最長約 4.5 個月，超過 150 天代表中間缺季，不沿用舊值。
 df = pd.merge_asof(
-    df_price.sort_values("date"),
-    df_eps_ttm[["available_date", "eps_ttm"]].sort_values("available_date"),
+    df_price.sort_values("date").astype({"date": "datetime64[ns]"}),
+    df_eps_ttm[["available_date", "eps_ttm"]]
+    .astype({"available_date": "datetime64[ns]"})
+    .sort_values("available_date"),
     left_on="date",
     right_on="available_date",
     direction="backward",
-).dropna(subset=["eps_ttm"])
+    tolerance=pd.Timedelta(days=150),
+)
 
-if df.empty:
+if df["eps_ttm"].isna().all():
     st.error("股價與已可取得的財報資料無法對齊，請增加檢視年數或稍後再試。")
     st.stop()
 
@@ -460,6 +463,8 @@ curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
 median_pe = float(np.median(valid_pe))
 
 # --------------------------- 指標卡片 ---------------------------
+
+eps_label = f"{curr_eps:.2f} 元" if np.isfinite(curr_eps) else "資料不足"
 
 if curr_eps < 0:
     pe_label = "虧損"
@@ -505,7 +510,7 @@ metrics_html = f"""
   </div>
   <div class="metric-card">
     <div class="metric-label">近四季 EPS</div>
-    <div class="metric-value">{curr_eps:.2f} 元</div>
+    <div class="metric-value">{eps_label}</div>
   </div>
   <div class="metric-card">
     <div class="metric-label">最新本益比 PE</div>
@@ -701,7 +706,7 @@ chart_config = {
 
 chart_html = fig.to_html(
     full_html=False,
-    include_plotlyjs=True,
+    include_plotlyjs="cdn",  # 由 CDN 載入，避免每次重繪傳送數 MB
     config=chart_config,
     div_id="pe-river-chart",
 )
@@ -905,7 +910,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - FinMind 此資料介面提供的財報日期不一定是實際公告日，因此目前以申報期限作保守代理；如需精確到實際公告日，應改接含公告日期的官方資料。
-        - 缺少季度或 EPS 非數值時，不會硬湊進 TTM。
+        - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
         - 本益比只適用於正 EPS；虧損期間不繪製河流。
         - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
         - 股票分割、減資、除權息及財報重編可能影響歷史價格與 EPS 的可比性，使用前仍應核對公司重大事件。
