@@ -1,4 +1,4 @@
-"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒與成交量附圖）。"""
+"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖與虧損期間標示）。"""
 
 import json
 from datetime import date
@@ -220,6 +220,30 @@ def apply_smooth_eps(
         result["eps_ttm"].notna(), eps_interp.to_numpy(), np.nan
     )
     return result
+
+
+def find_loss_intervals(plot_df: pd.DataFrame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """找出 TTM EPS <= 0（虧損）的連續日期區間，用於在背景標示淡灰區塊。"""
+    is_loss = plot_df["eps_ttm"].notna() & (plot_df["eps_ttm"] <= 0)
+    if not is_loss.any():
+        return []
+
+    dates = plot_df["date"].reset_index(drop=True)
+    flags = is_loss.reset_index(drop=True).to_numpy()
+    intervals = []
+    start_idx = None
+
+    for i, flag in enumerate(flags):
+        if flag and start_idx is None:
+            start_idx = i
+        elif not flag and start_idx is not None:
+            intervals.append((dates.iloc[start_idx], dates.iloc[i - 1]))
+            start_idx = None
+
+    if start_idx is not None:
+        intervals.append((dates.iloc[start_idx], dates.iloc[len(flags) - 1]))
+
+    return intervals
 
 
 # --------------------------- 台股資料抓取 ---------------------------
@@ -477,7 +501,6 @@ def fetch_tw_stock_raw(stock_id: str, years: int):
     )
 
     df_price = df_price[["date", "Open", "High", "Low", "Close", "Volume"]]
-    # 無成交日的 0 價視為缺值，避免 K 棒出現掉到 0 的長影線
     price_cols = ["Open", "High", "Low", "Close"]
     df_price[price_cols] = df_price[price_cols].where(df_price[price_cols] > 0)
     df_price["Open"] = df_price["Open"].fillna(df_price["Close"])
@@ -720,16 +743,13 @@ df["pe"] = np.where(
 valid_pe = df.loc[
     df["pe"].notna() & (df["pe"] > 0) & (df["pe"] < 120), "pe"
 ]
-
-if valid_pe.empty:
-    st.warning("檢視期間內沒有可用的正本益比資料，可能是 EPS 長期為負或 PE 過高。")
-    st.stop()
+has_valid_pe = not valid_pe.empty
 
 latest = df.iloc[-1]
 curr_price = float(latest["Close"])
-curr_eps = float(latest["eps_ttm"])
+curr_eps = float(latest["eps_ttm"]) if pd.notna(latest["eps_ttm"]) else np.nan
 curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
-median_pe = float(np.median(valid_pe))
+median_pe = float(np.median(valid_pe)) if has_valid_pe else np.nan
 
 default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
 
@@ -759,21 +779,30 @@ with ctrl_col5:
             st.error("格式錯誤，請輸入逗號分隔的正數（例如：10, 14, 18, 22, 26, 30）。")
             multiples = np.array(default_multiples, dtype=float)
     else:
-        percentiles = (
-            [10, 30, 50, 70, 90]
-            if band_count == 5
-            else [10, 26, 42, 58, 74, 90]
-        )
-        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
-        st.caption(
-            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
-        )
+        if has_valid_pe:
+            percentiles = (
+                [10, 30, 50, 70, 90]
+                if band_count == 5
+                else [10, 26, 42, 58, 74, 90]
+            )
+            multiples = np.percentile(valid_pe.to_numpy(), percentiles)
+            st.caption(
+                f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
+            )
+        else:
+            multiples = np.array([], dtype=float)
+            st.caption("目前期間皆為虧損或無正本益比，僅顯示 K 棒與成交量。")
+
+if not has_valid_pe:
+    st.info("ℹ️ 檢視期間內無有效的正本益比資料（可能為 EPS 虧損或 PE 高於 120 倍），下方仍顯示 K 線、成交量與灰底虧損區間。")
 
 # --------------------------- 指標卡片 ---------------------------
 
 eps_label = f"{curr_eps:.2f} 元" if np.isfinite(curr_eps) else "資料不足"
 
-if curr_eps < 0:
+if not np.isfinite(curr_eps):
+    pe_label = "資料不足"
+elif curr_eps < 0:
     pe_label = "虧損"
 elif curr_eps == 0:
     pe_label = "EPS = 0"
@@ -781,6 +810,8 @@ elif np.isfinite(curr_pe):
     pe_label = f"{curr_pe:.1f}x"
 else:
     pe_label = "無法計算"
+
+median_pe_label = f"{median_pe:.1f}x" if np.isfinite(median_pe) else "無正值"
 
 metrics_html = f"""
 <style>
@@ -824,7 +855,7 @@ metrics_html = f"""
   </div>
   <div class="metric-card">
     <div class="metric-label">期間中位數 PE</div>
-    <div class="metric-value">{median_pe:.1f}x</div>
+    <div class="metric-value">{median_pe_label}</div>
   </div>
 </div>
 """
@@ -837,7 +868,7 @@ adj_note = (
     else "檢視期間內未偵測到須還原的配股／分割／減資事件（或已關閉還原）。"
 )
 st.caption(
-    f"期間中位數 PE 僅以正 PE 且低於 120 倍的交易日計算；{adj_note}"
+    f"期間中位數 PE 僅以正 PE 且低於 120 倍的交易日計算；灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
 )
 
 # --------------------------- 河流圖（K棒 + 成交量附圖） ---------------------------
@@ -863,6 +894,19 @@ fig = make_subplots(
     row_heights=[0.72, 0.28],
 )
 
+# 標示虧損期間（TTM EPS <= 0）：以淡淡灰底區塊呈現，不繪製河流
+loss_intervals = find_loss_intervals(plot_df)
+for idx, (loss_start, loss_end) in enumerate(loss_intervals):
+    fig.add_vrect(
+        x0=loss_start,
+        x1=loss_end,
+        fillcolor="rgba(160, 160, 160, 0.16)",
+        layer="below",
+        line_width=0,
+        row=1,
+        col=1,
+    )
+
 colors = [
     "rgba(46, 204, 113, 0.28)",
     "rgba(52, 152, 219, 0.25)",
@@ -871,31 +915,32 @@ colors = [
     "rgba(231, 76, 60, 0.28)",
 ]
 
-positive_eps = plot_df["eps_ttm_plot"] > 0
+# 僅在實際 EPS > 0 且內插值 > 0 時繪製河流，虧損區間自動斷開不顯示
+positive_eps = (plot_df["eps_ttm"] > 0) & (plot_df["eps_ttm_plot"] > 0)
 
-# 主圖：PE 河流區間
-for i, multiple in enumerate(multiples):
-    band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
-    fig.add_trace(
-        go.Scatter(
-            x=plot_df["date"],
-            y=band_y,
-            mode="lines",
-            line=dict(
-                width=1,
-                dash="dot",
-                shape="spline" if is_smooth else "linear",
-                smoothing=0.6 if is_smooth else 0,
+if len(multiples) >= 2 and positive_eps.any():
+    for i, multiple in enumerate(multiples):
+        band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
+        fig.add_trace(
+            go.Scatter(
+                x=plot_df["date"],
+                y=band_y,
+                mode="lines",
+                line=dict(
+                    width=1,
+                    dash="dot",
+                    shape="spline" if is_smooth else "linear",
+                    smoothing=0.6 if is_smooth else 0,
+                ),
+                name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
+                fill="tonexty" if i > 0 else None,
+                fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
+                connectgaps=False,
+                hoverinfo="skip",
             ),
-            name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
-            fill="tonexty" if i > 0 else None,
-            fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
-            connectgaps=False,
-            hoverinfo="skip",
-        ),
-        row=1,
-        col=1,
-    )
+            row=1,
+            col=1,
+        )
 
 # 準備提示文字（漲跌與漲跌幅）
 hover_texts = []
@@ -906,7 +951,12 @@ for row in plot_df.itertuples():
     else:
         chg_str = "—"
     eps_str = f"{row.eps_ttm:.2f} 元" if pd.notna(row.eps_ttm) else "—"
-    pe_str = f"{row.pe:.1f}x" if pd.notna(row.pe) else "—"
+    if pd.notna(row.eps_ttm) and row.eps_ttm <= 0:
+        pe_str = "虧損(無PE)"
+    elif pd.notna(row.pe):
+        pe_str = f"{row.pe:.1f}x"
+    else:
+        pe_str = "—"
     hover_texts.append(
         f"開 {row.Open:.2f} / 高 {row.High:.2f}<br>"
         f"低 {row.Low:.2f} / 收 {row.Close:.2f}<br>"
@@ -931,6 +981,22 @@ fig.add_trace(
     row=1,
     col=1,
 )
+
+# 若有虧損區間，在圖例補上一筆說明
+if loss_intervals:
+    fig.add_trace(
+        go.Scatter(
+            x=[None],
+            y=[None],
+            mode="markers",
+            marker=dict(size=10, color="rgba(160, 160, 160, 0.35)", symbol="square"),
+            name="虧損期間",
+            showlegend=True,
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
 
 # 附圖：成交量（張），依當根 K 棒紅漲綠跌上色
 vol_colors = np.where(
@@ -958,7 +1024,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 圖表高度只在這裡決定一次，iframe 使用同一數值，避免手機版留白
 try:
     user_agent = st.context.headers.get("User-Agent", "")
 except Exception:
@@ -1219,7 +1284,9 @@ page_template = """<!DOCTYPE html>
       }
       const volStr = best[5] === null ? "—" : best[5].toLocaleString() + " 張";
       const epsStr = best[2] === null ? "—" : best[2].toFixed(2) + " 元";
-      const peStr = best[6] === null ? "—" : best[6].toFixed(1) + "x";
+      const peStr = (best[2] !== null && best[2] <= 0)
+        ? "虧損(無PE)"
+        : (best[6] === null ? "—" : best[6].toFixed(1) + "x");
 
       tip.innerHTML =
         "<b>" + best[0] + "</b><br>" +
@@ -1289,6 +1356,7 @@ if not df_events.empty:
             use_container_width=True,
             hide_index=True,
         )
+
 with st.expander("📋 財報(EPS=每股獲利)"):
     # 只保留表格右上角的「眼睛（顯示/隱藏欄位）」按鈕，隱藏搜尋、下載、全螢幕等其餘按鈕
     st.markdown(
@@ -1333,11 +1401,6 @@ with st.expander("📋 財報(EPS=每股獲利)"):
         use_container_width=True,
         hide_index=True,
     )
-    st.dataframe(
-        show_df.sort_values("財報期間截止日", ascending=False),
-        use_container_width=True,
-        hide_index=True,
-    )
 
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
@@ -1349,7 +1412,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
-        - 本益比只適用於正 EPS；虧損期間不繪製河流。
+        - 本益比只適用於正 EPS；虧損期間（TTM EPS ≤ 0）不繪製河流，並於主圖背景以淡灰底色區塊標示。
         - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
         """
     )
