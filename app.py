@@ -1,4 +1,4 @@
-"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖、虧損期間標示與 EPS 月增/年增）。"""
+"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖、虧損期間標示與 EPS 季增/年增）。"""
 
 import json
 from datetime import date
@@ -23,9 +23,23 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 縮小主標題字體大小
+# 縮小主標題字體大小，並壓平側邊欄 height=0 輔助腳本 iframe 的佔位空間
 st.markdown(
-    "<h1 style='font-size: 1.6rem; margin-bottom: 0.2rem;'>📈 台股本益比河流圖</h1>",
+    """
+    <style>
+      [data-testid="stSidebar"] div:has(> iframe[height="0"]),
+      [data-testid="stSidebar"] iframe[height="0"] {
+        height: 0 !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
+        overflow: hidden !important;
+        line-height: 0 !important;
+      }
+    </style>
+    <h1 style='font-size: 1.6rem; margin-bottom: 0.2rem;'>📈 台股本益比河流圖</h1>
+    """,
     unsafe_allow_html=True,
 )
 st.caption("以台股歷史 K 線（紅漲綠跌）及 FinMind 財報 EPS 計算 TTM 本益比，觀察歷史估值區間與成交量。")
@@ -36,6 +50,16 @@ st.caption("以台股歷史 K 線（紅漲綠跌）及 FinMind 財報 EPS 計算
 def _to_numeric(series: pd.Series) -> pd.Series:
     """將 API 欄位安全轉為數值。"""
     return pd.to_numeric(series, errors="coerce")
+
+
+def _safe_num(val, ndigits: int | None = 2):
+    """安全轉換為 JSON 數值，將 NaN 與 ±Inf 轉為 None。"""
+    if pd.isna(val) or not np.isfinite(val):
+        return None
+    f = float(val)
+    if ndigits is None:
+        return int(round(f))
+    return round(f, ndigits)
 
 
 def _quarter_end_to_available_date(period_end: pd.Timestamp) -> pd.Timestamp:
@@ -96,30 +120,71 @@ def apply_share_adjustment(
     df_eps: pd.DataFrame,
     df_events: pd.DataFrame,
     enabled: bool = True,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, int, bool]:
     """
-    依據配股、股票分割、減資等股本變動事件，同步追溯還原歷史開高低收、成交量與 EPS。
+    依據配股、股票分割、非現金減資等股本變動事件，同步追溯還原歷史開高低收、成交量與 EPS。
+    現金減資因參考價含退還股款，若自動套用會扭曲 EPS 與成交量，故標記但不自動套用。
+    回傳：(price_out, eps_out, events_with_status, applied_count, eps_adjusted)。
     """
     price_out = df_price.copy()
     eps_out = df_eps.copy()
-    price_out["Close_raw"] = price_out["Close"]
 
-    if not enabled or df_events is None or df_events.empty:
+    if df_events is None or df_events.empty:
         eps_out["eps"] = eps_out["eps_raw"]
-        return price_out, eps_out
+        return price_out, eps_out, pd.DataFrame(), 0, False
 
     events = (
         df_events.dropna(subset=["date", "factor"])
-        # 尚未生效（晚於最新股價日）的事件不可提前還原
-        .loc[lambda x: x["date"] <= price_out["date"].max()]
         .sort_values("date")
         .reset_index(drop=True)
+        .copy()
     )
+    if "apply_auto" not in events.columns:
+        events["apply_auto"] = True
+
+    if price_out.empty:
+        eps_out["eps"] = eps_out["eps_raw"]
+        events["status"] = "無股價資料（未套用）"
+        return price_out, eps_out, events, 0, False
+
+    price_min = price_out["date"].min()
+    price_max = price_out["date"].max()
+    eps_min = eps_out["date"].min() if not eps_out.empty else price_max
+
+    statuses: list[str] = []
+    active_rows = []
+    applied_count = 0
+
+    for ev in events.itertuples():
+        ev_dt = pd.Timestamp(ev.date)
+        apply_auto = bool(ev.apply_auto)
+        is_future = ev_dt > price_max
+        affects_price = (not is_future) and (ev_dt > price_min)
+        affects_eps = (not is_future) and (not eps_out.empty) and (ev_dt > eps_min)
+
+        if not apply_auto:
+            statuses.append("未自動套用（含現金退還）")
+        elif is_future:
+            statuses.append("未生效（晚於最新股價）")
+        elif not enabled:
+            statuses.append("未套用（原始數據模式）")
+        elif affects_price or affects_eps:
+            statuses.append("已套用還原")
+            applied_count += 1
+            active_rows.append(ev)
+        else:
+            statuses.append("早於檢視區間（無影響）")
+
+    events["status"] = statuses
+
+    if not enabled or not active_rows:
+        eps_out["eps"] = eps_out["eps_raw"]
+        return price_out, eps_out, events, 0, False
 
     def _calc_cumulative_divisor(dates: pd.Series) -> np.ndarray:
         d_arr = pd.to_datetime(dates).to_numpy()
         divisors = np.ones(len(d_arr), dtype=float)
-        for ev in events.itertuples():
+        for ev in active_rows:
             ev_dt = np.datetime64(pd.Timestamp(ev.date))
             mask = d_arr < ev_dt
             if np.isfinite(ev.factor) and ev.factor > 0:
@@ -137,15 +202,44 @@ def apply_share_adjustment(
     eps_div = _calc_cumulative_divisor(eps_out["date"])
     eps_out["eps"] = eps_out["eps_raw"] / eps_div
 
-    return price_out, eps_out
+    eps_adjusted = (
+        bool(((eps_out["eps"] - eps_out["eps_raw"]).abs() > 1e-9).any())
+        if not eps_out.empty
+        else False
+    )
+
+    return price_out, eps_out, events, applied_count, eps_adjusted
+
+
+def _growth_note(curr, prev, prefix: str) -> str:
+    """針對負數基期、虧轉盈、盈轉虧與零基期產生簡短說明。"""
+    if pd.isna(curr) or pd.isna(prev):
+        return ""
+    if prev < 0 and curr > 0:
+        return f"{prefix}虧轉盈"
+    if prev > 0 and curr < 0:
+        return f"{prefix}盈轉虧"
+    if prev < 0 and curr < 0:
+        if curr > prev:
+            return f"{prefix}虧損縮小"
+        if curr < prev:
+            return f"{prefix}虧損擴大"
+        return f"{prefix}連虧持平"
+    if prev == 0:
+        if curr > 0:
+            return f"{prefix}轉正"
+        if curr < 0:
+            return f"{prefix}轉負"
+    return ""
 
 
 def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
-    """只對連續四季資料計算 TTM，並同步計算單季 EPS 的月增（相較上一季）與年增（相較去年同季）。"""
+    """只對連續四季資料計算 TTM，並計算單季 EPS 的季增（QoQ）與年增（YoY）。"""
     result = df_eps.copy()
     result["eps_ttm"] = np.nan
     result["eps_qoq_pct"] = np.nan
     result["eps_yoy_pct"] = np.nan
+    result["eps_note"] = ""
 
     if result.empty:
         return result
@@ -158,35 +252,108 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
     contiguous_ttm = period_ordinals.diff(3).eq(3)
     result["eps_ttm"] = rolling_sum.where(contiguous_ttm)
 
-    # 月增（季報對應上一連續季度）
+    # 季增（相較前一連續季度）；基期為正值時才計算百分比，負基期改以備註說明避免誤導
     prev_q_eps = eps_values.shift(1)
     contiguous_qoq = period_ordinals.diff(1).eq(1)
-    qoq_raw = np.where(
-        contiguous_qoq & prev_q_eps.notna() & (prev_q_eps != 0) & eps_values.notna(),
-        ((eps_values - prev_q_eps) / prev_q_eps.abs()) * 100.0,
+    safe_prev_q = prev_q_eps.where(prev_q_eps > 0)
+    result["eps_qoq_pct"] = np.where(
+        contiguous_qoq & safe_prev_q.notna() & eps_values.notna(),
+        ((eps_values - safe_prev_q) / safe_prev_q) * 100.0,
         np.nan,
     )
-    result["eps_qoq_pct"] = qoq_raw
 
-    # 年增（對應去年同季）
+    # 年增（相較去年同季）
     prev_y_eps = eps_values.shift(4)
     contiguous_yoy = period_ordinals.diff(4).eq(4)
-    yoy_raw = np.where(
-        contiguous_yoy & prev_y_eps.notna() & (prev_y_eps != 0) & eps_values.notna(),
-        ((eps_values - prev_y_eps) / prev_y_eps.abs()) * 100.0,
+    safe_prev_y = prev_y_eps.where(prev_y_eps > 0)
+    result["eps_yoy_pct"] = np.where(
+        contiguous_yoy & safe_prev_y.notna() & eps_values.notna(),
+        ((eps_values - safe_prev_y) / safe_prev_y) * 100.0,
         np.nan,
     )
-    result["eps_yoy_pct"] = yoy_raw
+
+    notes: list[str] = []
+    for i in range(len(result)):
+        parts = []
+        if bool(contiguous_qoq.iloc[i]):
+            n_q = _growth_note(eps_values.iloc[i], prev_q_eps.iloc[i], "季")
+            if n_q:
+                parts.append(n_q)
+        if bool(contiguous_yoy.iloc[i]):
+            n_y = _growth_note(eps_values.iloc[i], prev_y_eps.iloc[i], "年")
+            if n_y:
+                parts.append(n_y)
+        notes.append("／".join(parts))
+    result["eps_note"] = notes
 
     return result
 
 
-def _format_pct(val) -> str:
-    """將成長率數值格式化為帶正負號的百分比字串。"""
-    if pd.isna(val) or not np.isfinite(val):
-        return "—"
-    sign = "+" if val > 0 else ""
-    return f"{sign}{val:.1f}%"
+def apply_smooth_eps(
+    df_daily: pd.DataFrame,
+    df_eps_ttm: pd.DataFrame,
+) -> pd.DataFrame:
+    """依連續季度區塊在時間軸上做線性內插，避免跨缺季內插與未來財報提前拉高。"""
+    result = df_daily.sort_values("date").copy()
+    result["eps_ttm_plot"] = np.nan
+
+    if result.empty or df_eps_ttm.empty:
+        return result
+
+    max_price_date = result["date"].max()
+    eps_work = (
+        df_eps_ttm.sort_values("available_date")
+        .drop_duplicates("available_date", keep="last")
+        .copy()
+    )
+    eps_work["available_date"] = pd.to_datetime(eps_work["available_date"])
+    # 排除晚於最新股價日的財報代理日，確保最新一點與保守 TTM 一致
+    eps_work = (
+        eps_work.loc[eps_work["available_date"] <= max_price_date]
+        .sort_values("available_date")
+        .reset_index(drop=True)
+    )
+
+    if eps_work.empty:
+        result["eps_ttm_plot"] = result["eps_ttm"]
+        return result
+
+    ordinals = eps_work["period"].map(lambda p: p.ordinal)
+    eps_work["seg_id"] = ordinals.diff().ne(1).cumsum()
+
+    interp_series = pd.Series(np.nan, index=result.index, dtype=float)
+    unique_segs = eps_work["seg_id"].unique()
+
+    for idx, seg in enumerate(unique_segs):
+        seg_df = eps_work.loc[eps_work["seg_id"] == seg]
+        seg_start = seg_df["available_date"].min()
+        if idx + 1 < len(unique_segs):
+            next_seg_start = eps_work.loc[
+                eps_work["seg_id"] == unique_segs[idx + 1], "available_date"
+            ].min()
+            mask = (result["date"] >= seg_start) & (result["date"] < next_seg_start)
+        else:
+            mask = result["date"] >= seg_start
+
+        if not mask.any():
+            continue
+
+        seg_dates = pd.Index(result.loc[mask, "date"])
+        seg_eps = seg_df.set_index("available_date")["eps_ttm"].sort_index()
+        all_dates = seg_dates.union(seg_eps.index)
+        seg_interp = (
+            seg_eps.reindex(all_dates)
+            .sort_index()
+            .interpolate(method="time")
+            .ffill()
+            .reindex(seg_dates)
+        )
+        interp_series.loc[mask] = seg_interp.to_numpy()
+
+    result["eps_ttm_plot"] = np.where(
+        result["eps_ttm"].notna(), interp_series.to_numpy(), np.nan
+    )
+    return result
 
 
 def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
@@ -211,9 +378,19 @@ def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
                 Volume=("Volume", "sum"),
                 # "last" 會略過 NaN 而沿用舊值，這裡固定取期末那一筆
                 eps_ttm=("eps_ttm", lambda s: s.iloc[-1]),
-                pe=("pe", lambda s: s.iloc[-1]),
+                eps_display=("eps_display", lambda s: s.iloc[-1]),
             )
             .reset_index(drop=True)
+        )
+        out["pe"] = np.where(
+            (out["eps_ttm"] > 0) & (out["Close"] > 0),
+            out["Close"] / out["eps_ttm"],
+            np.nan,
+        )
+        out["pe_display"] = np.where(
+            (out["eps_display"] > 0) & (out["Close"] > 0),
+            out["Close"] / out["eps_display"],
+            np.nan,
         )
 
     out["prev_close"] = out["Close"].shift(1)
@@ -226,52 +403,54 @@ def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
     return out
 
 
-def apply_smooth_eps(
-    plot_df: pd.DataFrame,
-    df_eps_ttm: pd.DataFrame,
-) -> pd.DataFrame:
-    """將季 EPS（TTM）依照時間做線性內插，消除階梯狀跳動。"""
-    result = plot_df.copy()
-    eps_series = (
-        df_eps_ttm.drop_duplicates("available_date", keep="last")
-        .set_index("available_date")["eps_ttm"]
-        .sort_index()
-    )
-    all_dates = pd.Index(result["date"]).union(eps_series.index)
-    eps_interp = (
-        eps_series.reindex(all_dates)
-        .sort_index()
-        .interpolate(method="time")
-        .ffill()
-        .bfill()
-        .reindex(result["date"])
-    )
-    result["eps_ttm_plot"] = np.where(
-        result["eps_ttm"].notna(), eps_interp.to_numpy(), np.nan
-    )
-    return result
-
-
-def find_loss_intervals(plot_df: pd.DataFrame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
-    """找出 TTM EPS <= 0（虧損）的連續日期區間，用於在背景標示淡灰區塊。"""
-    is_loss = plot_df["eps_ttm"].notna() & (plot_df["eps_ttm"] <= 0)
+def find_loss_intervals(
+    plot_df: pd.DataFrame, freq_label: str
+) -> list[tuple[str, str]]:
+    """找出顯示用 TTM EPS <= 0（虧損）的連續區間，並以相鄰K棒中點計算左右邊界避免單根消失。"""
+    eps_col = "eps_display" if "eps_display" in plot_df.columns else "eps_ttm"
+    is_loss = plot_df[eps_col].notna() & (plot_df[eps_col] <= 0)
     if not is_loss.any():
         return []
 
-    dates = plot_df["date"].reset_index(drop=True)
+    dates = pd.to_datetime(plot_df["date"]).reset_index(drop=True)
     flags = is_loss.reset_index(drop=True).to_numpy()
-    intervals = []
+    half_pad = {
+        "日": pd.Timedelta(hours=12),
+        "周": pd.Timedelta(days=3, hours=12),
+        "月": pd.Timedelta(days=15),
+    }.get(freq_label, pd.Timedelta(hours=12))
+
+    n = len(flags)
+    intervals: list[tuple[str, str]] = []
     start_idx = None
 
     for i, flag in enumerate(flags):
         if flag and start_idx is None:
             start_idx = i
         elif not flag and start_idx is not None:
-            intervals.append((dates.iloc[start_idx], dates.iloc[i - 1]))
+            end_idx = i - 1
+            x0 = (
+                dates.iloc[start_idx] - (dates.iloc[start_idx] - dates.iloc[start_idx - 1]) / 2
+                if start_idx > 0
+                else dates.iloc[start_idx] - half_pad
+            )
+            x1 = dates.iloc[end_idx] + (dates.iloc[end_idx + 1] - dates.iloc[end_idx]) / 2
+            intervals.append(
+                (x0.strftime("%Y-%m-%d %H:%M:%S"), x1.strftime("%Y-%m-%d %H:%M:%S"))
+            )
             start_idx = None
 
     if start_idx is not None:
-        intervals.append((dates.iloc[start_idx], dates.iloc[len(flags) - 1]))
+        end_idx = n - 1
+        x0 = (
+            dates.iloc[start_idx] - (dates.iloc[start_idx] - dates.iloc[start_idx - 1]) / 2
+            if start_idx > 0
+            else dates.iloc[start_idx] - half_pad
+        )
+        x1 = dates.iloc[end_idx] + half_pad
+        intervals.append(
+            (x0.strftime("%Y-%m-%d %H:%M:%S"), x1.strftime("%Y-%m-%d %H:%M:%S"))
+        )
 
     return intervals
 
@@ -312,8 +491,9 @@ def _fetch_tw_stock_list_raw() -> pd.DataFrame:
             na=False,
         )
 
+    # 移除「特$」，避免誤殺如「4108 懷特」等普通股
     mask &= ~df_info["stock_name"].str.contains(
-        r"ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\d+|售\d+|展\d+",
+        r"ETF|ETN|債|期貨|反1|正2|甲特|乙特|購\d+|售\d+|展\d+",
         case=False,
         na=False,
     )
@@ -363,9 +543,10 @@ def fetch_share_adjustment_events(
     api: DataLoader,
     stock_id: str,
     start_date: str,
-) -> pd.DataFrame:
-    """安全抓取配股、股票分割、減資等事件。"""
+) -> tuple[pd.DataFrame, list[str]]:
+    """安全抓取配股、股票分割、減資等事件，並回傳異常訊息避免靜默吞錯。"""
     records = []
+    warnings: list[str] = []
 
     try:
         df_div = api.taiwan_stock_dividend(
@@ -390,16 +571,18 @@ def fetch_share_adjustment_events(
                     0.0 if pd.isna(s_stat) else float(s_stat)
                 )
                 if stock_div > 0:
+                    # 依台股常見 10 元面額計算股數放大倍率
                     factor = 1.0 + (stock_div / 10.0)
                     records.append(
                         {
                             "date": ex_dt,
-                            "type": f"配股 {stock_div:.2f} 元",
+                            "type": f"配股 {stock_div:.2f} 元（按10元面額估算）",
                             "factor": factor,
+                            "apply_auto": True,
                         }
                     )
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.append(f"配股事件抓取失敗（{type(exc).__name__}）")
 
     if hasattr(api, "taiwan_stock_split_price"):
         try:
@@ -429,10 +612,11 @@ def fetch_share_adjustment_events(
                                     "date": dt,
                                     "type": f"股票分割/面額變更 ({factor:.2f}x)",
                                     "factor": factor,
+                                    "apply_auto": True,
                                 }
                             )
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.append(f"股票分割事件抓取失敗（{type(exc).__name__}）")
 
     if hasattr(api, "taiwan_stock_capital_reduction_reference_price"):
         try:
@@ -459,6 +643,10 @@ def fetch_share_adjustment_events(
                         ),
                         errors="coerce",
                     )
+                    reason = str(
+                        getattr(row, "Reason", getattr(row, "reason", "")) or ""
+                    )
+                    is_cash_reduction = ("現金" in reason) or ("退還" in reason)
                     if (
                         pd.notna(dt)
                         and np.isfinite(b_px)
@@ -467,37 +655,47 @@ def fetch_share_adjustment_events(
                     ):
                         factor = float(b_px / a_px)
                         if abs(factor - 1.0) > 0.01:
-                            records.append(
-                                {
-                                    "date": dt,
-                                    "type": f"減資調整 ({factor:.2f}x)",
-                                    "factor": factor,
-                                }
-                            )
-        except Exception:
-            pass
+                            if is_cash_reduction:
+                                records.append(
+                                    {
+                                        "date": dt,
+                                        "type": f"現金減資參考價變動 ({factor:.2f}x，含退現影響)",
+                                        "factor": factor,
+                                        "apply_auto": False,
+                                    }
+                                )
+                            else:
+                                records.append(
+                                    {
+                                        "date": dt,
+                                        "type": f"減資調整 ({factor:.2f}x)",
+                                        "factor": factor,
+                                        "apply_auto": True,
+                                    }
+                                )
+        except Exception as exc:
+            warnings.append(f"減資事件抓取失敗（{type(exc).__name__}）")
 
     if not records:
-        return pd.DataFrame(columns=["date", "type", "factor"])
+        return pd.DataFrame(columns=["date", "type", "factor", "apply_auto"]), warnings
 
-    return (
+    df_ev = (
         pd.DataFrame(records)
         .sort_values("date")
         .drop_duplicates(subset=["date", "type"], keep="last")
         .reset_index(drop=True)
     )
+    return df_ev, warnings
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_tw_stock_raw(stock_id: str, years: int):
-    """抓取台股日 K 線（開高低收與成交張數）、財報 EPS 與股本變動事件。"""
+def _fetch_tw_stock_raw_full(stock_id: str, cache_day: str):
+    """依股票代號一次快取 10 年股價與 12 年財報／股本變動，切換年數時可於記憶體直接切片。"""
     api = _make_api()
 
-    today = date.today()
-    price_start = (today - relativedelta(years=years)).strftime("%Y-%m-%d")
-    financial_start = (
-        today - relativedelta(years=years + 2)
-    ).strftime("%Y-%m-%d")
+    today = date.fromisoformat(cache_day)
+    price_start = (today - relativedelta(years=10)).strftime("%Y-%m-%d")
+    financial_start = (today - relativedelta(years=12)).strftime("%Y-%m-%d")
 
     df_price = api.taiwan_stock_daily(
         stock_id=stock_id,
@@ -555,22 +753,54 @@ def fetch_tw_stock_raw(stock_id: str, years: int):
     if df_eps.empty:
         raise ValueError(f"台股 {stock_id} 無可用 EPS 欄位資料。")
 
-    df_events = fetch_share_adjustment_events(api, stock_id, financial_start)
+    df_events, event_warnings = fetch_share_adjustment_events(
+        api, stock_id, financial_start
+    )
 
-    return df_price, df_eps, df_events
+    return df_price, df_eps, df_events, event_warnings
 
 
 def fetch_tw_stock(stock_id: str, years: int):
     try:
-        df_price, df_eps, df_events = fetch_tw_stock_raw(stock_id, years)
-        return df_price, df_eps, df_events, None
+        today = date.today()
+        df_price_all, df_eps_all, df_events_all, event_warnings = (
+            _fetch_tw_stock_raw_full(stock_id, today.isoformat())
+        )
+        price_cutoff = pd.Timestamp(today - relativedelta(years=years))
+        fin_cutoff = pd.Timestamp(today - relativedelta(years=years + 2))
+
+        df_price = (
+            df_price_all.loc[df_price_all["date"] >= price_cutoff]
+            .reset_index(drop=True)
+            .copy()
+        )
+        if df_price.empty:
+            raise ValueError(f"台股 {stock_id} 在近 {years} 年內無可用股價資料。")
+
+        df_eps = (
+            df_eps_all.loc[df_eps_all["date"] >= fin_cutoff]
+            .reset_index(drop=True)
+            .copy()
+        )
+        if df_eps.empty:
+            raise ValueError(f"台股 {stock_id} 在對應期間內無可用 EPS 資料。")
+
+        df_events = (
+            df_events_all.loc[df_events_all["date"] >= fin_cutoff]
+            .reset_index(drop=True)
+            .copy()
+            if not df_events_all.empty
+            else pd.DataFrame(columns=["date", "type", "factor", "apply_auto"])
+        )
+        return df_price, df_eps, df_events, event_warnings, None
     except ValueError as exc:
-        return None, None, pd.DataFrame(), str(exc)
+        return None, None, pd.DataFrame(), [], str(exc)
     except Exception as exc:
         return (
             None,
             None,
             pd.DataFrame(),
+            [],
             f"FinMind 資料抓取失敗：{type(exc).__name__}: {exc}",
         )
 
@@ -614,26 +844,65 @@ with st.sidebar:
         """
         <script>
           (function () {
-            const doc = window.parent.document;
-            function attachSelectOnClick() {
-              const sidebar = doc.querySelector('[data-testid="stSidebar"]');
-              if (!sidebar) {
-                setTimeout(attachSelectOnClick, 250);
-                return;
-              }
-              const inputs = sidebar.querySelectorAll('div[data-baseweb="select"] input, input[type="text"]');
+            let doc;
+            try {
+              doc = window.parent.document;
+            } catch (e) {
+              return;
+            }
+            function selectAllText(inp) {
+              setTimeout(function () {
+                try {
+                  if (typeof inp.setSelectionRange === "function" && inp.value) {
+                    inp.setSelectionRange(0, inp.value.length);
+                  } else {
+                    inp.select();
+                  }
+                } catch (e) {
+                  try { inp.select(); } catch (_) {}
+                }
+              }, 20);
+            }
+            function attachToInputs(root) {
+              const inputs = root.querySelectorAll('div[data-baseweb="select"] input, input[type="text"]');
               inputs.forEach(function (inp) {
                 if (inp.dataset.selectOnClickAttached) return;
                 inp.dataset.selectOnClickAttached = "true";
+                let focusedOnce = false;
+                inp.addEventListener("focus", function () {
+                  focusedOnce = true;
+                  selectAllText(inp);
+                });
                 inp.addEventListener("click", function () {
-                  setTimeout(function () {
-                    inp.select();
-                  }, 10);
+                  if (!focusedOnce) {
+                    selectAllText(inp);
+                  }
+                  focusedOnce = false;
+                });
+                inp.addEventListener("blur", function () {
+                  focusedOnce = false;
                 });
               });
             }
-            attachSelectOnClick();
-            setInterval(attachSelectOnClick, 1000);
+            function initObserver() {
+              const sidebar = doc.querySelector('[data-testid="stSidebar"]');
+              if (!sidebar) {
+                setTimeout(initObserver, 250);
+                return;
+              }
+              attachToInputs(sidebar);
+              if (window.__sidebarSelectObserver) {
+                window.__sidebarSelectObserver.disconnect();
+              }
+              window.__sidebarSelectObserver = new MutationObserver(function () {
+                attachToInputs(sidebar);
+              });
+              window.__sidebarSelectObserver.observe(sidebar, {
+                childList: true,
+                subtree: true
+              });
+            }
+            initObserver();
           })();
         </script>
         """,
@@ -642,7 +911,6 @@ with st.sidebar:
     )
 
     years = st.slider("檢視年數", min_value=1, max_value=10, value=2)
-    band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
     run_btn = st.button(
         "產生河流圖",
         type="primary",
@@ -653,7 +921,6 @@ if run_btn:
     st.session_state["query"] = {
         "selected": selected_stock or "",
         "years": years,
-        "band_count": band_count,
     }
 
 query = st.session_state.get("query")
@@ -664,7 +931,6 @@ if not query:
 
 selected = (query.get("selected") or "").strip()
 years = query["years"]
-band_count = query["band_count"]
 
 if not selected:
     st.warning("請先選擇一檔台股。")
@@ -682,11 +948,19 @@ if not symbol:
 display_title = f"{symbol} {stock_name}".strip()
 
 with st.spinner(f"正在抓取 {display_title} 的股價、財報與股本變動資料..."):
-    df_price_raw, df_eps_raw, df_events, err = fetch_tw_stock(symbol, years)
+    df_price_raw, df_eps_raw, df_events_raw, event_warnings, err = fetch_tw_stock(
+        symbol, years
+    )
 
 if err:
     st.error(err)
     st.stop()
+
+if event_warnings:
+    st.warning(
+        "⚠️ 股本變動事件抓取未完全成功（可能受限於 FinMind 額度或暫時連線異常），還原結果可能不完整："
+        + "；".join(event_warnings)
+    )
 
 if df_eps_raw is None or df_eps_raw.empty:
     st.error("沒有可用的 EPS 資料。")
@@ -712,7 +986,7 @@ with ctrl_col2:
         ["平滑曲線", "階梯狀"],
         index=0,
         horizontal=True,
-        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
+        help="平滑曲線為連續季度內之時間線性內插（不含未來財報）；階梯狀忠實呈現季報公布跳動。",
     )
 
 with ctrl_col3:
@@ -721,7 +995,7 @@ with ctrl_col3:
         ["開啟還原", "原始數據"],
         index=0,
         horizontal=True,
-        help="開啟後會依配股、分割、減資比例同步追溯還原歷史股價與 EPS。",
+        help="開啟後會依配股、分割、非現金減資比例同步追溯還原歷史股價與 EPS。",
     )
 
 with ctrl_col4:
@@ -733,17 +1007,27 @@ with ctrl_col4:
     )
 
 enable_adj = adj_mode == "開啟還原"
-df_price, df_eps = apply_share_adjustment(
-    df_price_raw,
-    df_eps_raw,
-    df_events,
-    enabled=enable_adj,
+df_price, df_eps, df_events_status, applied_ev_count, eps_adjusted = (
+    apply_share_adjustment(
+        df_price_raw,
+        df_eps_raw,
+        df_events_raw,
+        enabled=enable_adj,
+    )
 )
+
+has_cash_reduction_skip = (
+    not df_events_status.empty
+    and df_events_status["status"].eq("未自動套用（含現金退還）").any()
+)
+if enable_adj and has_cash_reduction_skip:
+    st.warning("偵測到含現金退還之減資事件；為避免退現金額扭曲 EPS 與成交量，程式已跳過該筆自動還原，請留意歷史銜接處。")
 
 # --------------------------- TTM 與 PE 計算 ---------------------------
 
-df_eps_ttm = add_ttm_with_contiguous_quarters(df_eps)
-df_eps_ttm = df_eps_ttm.dropna(subset=["eps_ttm"]).copy()
+# df_eps_all 保留所有季度（含前 3 季與缺季後單季）供下方明細表顯示
+df_eps_all = add_ttm_with_contiguous_quarters(df_eps)
+df_eps_ttm = df_eps_all.dropna(subset=["eps_ttm"]).copy()
 
 if df_eps_ttm.empty:
     st.error("目前沒有連續四季的有效 EPS，無法計算 TTM 本益比。")
@@ -770,15 +1054,31 @@ df["pe"] = np.where(
     np.nan,
 )
 
+# 指標卡、分位數、河流線條、虧損灰底與提示框統一使用 eps_display / pe_display
+is_smooth = smooth_mode == "平滑曲線"
+if is_smooth:
+    df = apply_smooth_eps(df, df_eps_ttm)
+    df["eps_display"] = df["eps_ttm_plot"]
+else:
+    df["eps_ttm_plot"] = df["eps_ttm"]
+    df["eps_display"] = df["eps_ttm"]
+
+df["pe_display"] = np.where(
+    (df["eps_display"] > 0) & (df["Close"] > 0),
+    df["Close"] / df["eps_display"],
+    np.nan,
+)
+
 valid_pe = df.loc[
-    df["pe"].notna() & (df["pe"] > 0) & (df["pe"] < 120), "pe"
+    df["pe_display"].notna() & (df["pe_display"] > 0) & (df["pe_display"] < 120),
+    "pe_display",
 ]
 has_valid_pe = not valid_pe.empty
 
 latest = df.iloc[-1]
-curr_price = float(latest["Close"])
-curr_eps = float(latest["eps_ttm"]) if pd.notna(latest["eps_ttm"]) else np.nan
-curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
+curr_price = float(latest["Close"]) if pd.notna(latest["Close"]) else np.nan
+curr_eps = float(latest["eps_display"]) if pd.notna(latest["eps_display"]) else np.nan
+curr_pe = float(latest["pe_display"]) if pd.notna(latest["pe_display"]) else np.nan
 median_pe = float(np.median(valid_pe)) if has_valid_pe else np.nan
 
 default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
@@ -788,11 +1088,12 @@ with ctrl_col5:
         custom_input = st.text_input(
             "自訂河流倍數（逗號分隔）",
             value="10, 14, 18, 22, 26, 30",
-            help="輸入正數倍數，會自動由小到大排序繪製。",
+            help="支援半形與全形逗號，自動由小到大排序繪製。",
         )
         try:
+            normalized_input = custom_input.replace("，", ",").replace("、", ",")
             parsed_values = []
-            for item in custom_input.split(","):
+            for item in normalized_input.split(","):
                 item = item.strip()
                 if not item:
                     continue
@@ -809,6 +1110,12 @@ with ctrl_col5:
             st.error("格式錯誤，請輸入逗號分隔的正數（例如：10, 14, 18, 22, 26, 30）。")
             multiples = np.array(default_multiples, dtype=float)
     else:
+        band_count = st.radio(
+            "分位數層數",
+            [5, 6],
+            index=0,
+            horizontal=True,
+        )
         if has_valid_pe:
             percentiles = (
                 [10, 30, 50, 70, 90]
@@ -817,7 +1124,7 @@ with ctrl_col5:
             )
             multiples = np.percentile(valid_pe.to_numpy(), percentiles)
             st.caption(
-                f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
+                f"目前倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
             )
         else:
             multiples = np.array([], dtype=float)
@@ -828,6 +1135,7 @@ if not has_valid_pe:
 
 # --------------------------- 指標卡片 ---------------------------
 
+price_label = f"{curr_price:,.2f} 元" if np.isfinite(curr_price) else "資料不足"
 eps_label = f"{curr_eps:.2f} 元" if np.isfinite(curr_eps) else "資料不足"
 
 if not np.isfinite(curr_eps):
@@ -873,7 +1181,7 @@ metrics_html = f"""
 <div class="metric-grid">
   <div class="metric-card">
     <div class="metric-label">最新收盤價</div>
-    <div class="metric-value">{curr_price:,.2f} 元</div>
+    <div class="metric-value">{price_label}</div>
   </div>
   <div class="metric-card">
     <div class="metric-label">近四季 EPS</div>
@@ -892,13 +1200,18 @@ metrics_html = f"""
 
 st.markdown(metrics_html, unsafe_allow_html=True)
 
-adj_note = (
-    f"已偵測並還原 {len(df_events)} 筆配股／分割／減資事件。"
-    if enable_adj and not df_events.empty
-    else "檢視期間內未偵測到須還原的配股／分割／減資事件（或已關閉還原）。"
-)
+if not enable_adj:
+    adj_note = "目前已關閉配股／分割還原（顯示原始數據）。"
+elif applied_ev_count > 0:
+    adj_note = f"已實際套用 {applied_ev_count} 筆配股／分割／減資還原事件（共偵測 {len(df_events_status)} 筆）。"
+elif not df_events_status.empty:
+    adj_note = f"偵測到 {len(df_events_status)} 筆事件，但皆未生效、早於檢視區間或含現金退還未套用。"
+else:
+    adj_note = "檢視期間內未偵測到須還原的配股／分割／減資事件。"
+
+mode_note = "平滑基準" if is_smooth else "階梯基準"
 st.caption(
-    f"期間中位數 PE 僅以正 PE 且低於 120 倍的交易日計算；灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
+    f"期間中位數 PE 依目前{mode_note}下正 PE 且低於 120 倍的交易日計算；灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
 )
 
 # --------------------------- 河流圖（K棒 + 成交量附圖） ---------------------------
@@ -909,22 +1222,6 @@ if plot_df.empty:
     st.warning("切換後的週期無可用資料，請調整檢視年數或週期。")
     st.stop()
 
-is_smooth = smooth_mode == "平滑曲線"
-if is_smooth:
-    plot_df = apply_smooth_eps(plot_df, df_eps_ttm)
-    # 讓平滑曲線模式下的顯示倍率與河流線條使用同一基準的 EPS，避免數值與線條高低錯位
-    plot_df["pe_display"] = np.where(
-        (plot_df["eps_ttm_plot"] > 0) & (plot_df["Close"] > 0),
-        plot_df["Close"] / plot_df["eps_ttm_plot"],
-        np.nan,
-    )
-    plot_df["eps_display"] = plot_df["eps_ttm_plot"]
-else:
-    plot_df = plot_df.copy()
-    plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
-    plot_df["pe_display"] = plot_df["pe"]
-    plot_df["eps_display"] = plot_df["eps_ttm"]
-
 fig = make_subplots(
     rows=2,
     cols=1,
@@ -933,9 +1230,9 @@ fig = make_subplots(
     row_heights=[0.72, 0.28],
 )
 
-# 標示虧損期間（TTM EPS <= 0）：以淡淡灰底區塊呈現，不繪製河流
-loss_intervals = find_loss_intervals(plot_df)
-for idx, (loss_start, loss_end) in enumerate(loss_intervals):
+# 標示虧損期間（顯示用 TTM EPS <= 0）：以淡灰底色區塊呈現，與河流斷開位置完全同步
+loss_intervals = find_loss_intervals(plot_df, freq_label)
+for loss_start, loss_end in loss_intervals:
     fig.add_vrect(
         x0=loss_start,
         x1=loss_end,
@@ -954,22 +1251,22 @@ colors = [
     "rgba(231, 76, 60, 0.28)",
 ]
 
-# 僅在實際 EPS > 0 且內插值 > 0 時繪製河流，虧損區間自動斷開不顯示
-positive_eps = (plot_df["eps_ttm"] > 0) & (plot_df["eps_ttm_plot"] > 0)
+# 僅在 eps_display > 0 時繪製河流，虧損區間自動斷開不顯示
+positive_eps = plot_df["eps_display"] > 0
 
 if len(multiples) >= 2 and positive_eps.any():
     for i, multiple in enumerate(multiples):
-        band_y = (plot_df["eps_ttm_plot"] * multiple).where(positive_eps)
+        band_y = (plot_df["eps_display"] * multiple).where(positive_eps)
         fig.add_trace(
             go.Scatter(
                 x=plot_df["date"],
                 y=band_y,
                 mode="lines",
+                # eps_display 已於時間軸線性內插，此處統一使用 linear 避免 spline 過衝
                 line=dict(
                     width=1,
                     dash="dot",
-                    shape="spline" if is_smooth else "linear",
-                    smoothing=0.6 if is_smooth else 0,
+                    shape="linear",
                 ),
                 name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
                 fill="tonexty" if i > 0 else None,
@@ -1067,7 +1364,8 @@ try:
     user_agent = st.context.headers.get("User-Agent", "")
 except Exception:
     user_agent = ""
-chart_height = 460 if "Mobi" in user_agent else 600
+is_mobile = any(k in user_agent for k in ("Mobi", "Android", "iPhone", "iPod"))
+chart_height = 480 if is_mobile else 600
 
 fig.update_layout(
     title=None,
@@ -1077,18 +1375,32 @@ fig.update_layout(
     legend=dict(
         orientation="h",
         yanchor="top",
-        y=-0.12,
+        y=-0.09 if is_mobile else -0.08,
         xanchor="center",
         x=0.5,
+        font=dict(size=10 if is_mobile else 12),
+        tracegroupgap=2,
+        itemwidth=30,
     ),
-    margin=dict(l=38, r=4, t=10, b=48),
+    margin=dict(l=38, r=6, t=10, b=72 if is_mobile else 60),
 )
 
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
 if freq_label == "日":
     days = pd.DatetimeIndex(plot_df["date"]).normalize()
-    closed = pd.date_range(days.min(), days.max()).difference(days)
-    fig.update_xaxes(rangebreaks=[dict(values=closed.strftime("%Y-%m-%d").tolist())])
+    all_cal = pd.date_range(days.min(), days.max())
+    if (days.dayofweek >= 5).any():
+        # 保留早年（如 2019 前）補行交易的週六，退回完整休市清單
+        closed = all_cal.difference(days)
+        fig.update_xaxes(rangebreaks=[dict(values=closed.strftime("%Y-%m-%d").tolist())])
+    else:
+        # 常見情況：以週末區間搭配平日國定假日，大幅縮減 JSON 體積
+        weekday_holidays = all_cal[all_cal.dayofweek < 5].difference(days)
+        rbreaks = [dict(bounds=["sat", "mon"])]
+        if not weekday_holidays.empty:
+            rbreaks.append(dict(values=weekday_holidays.strftime("%Y-%m-%d").tolist()))
+        fig.update_xaxes(rangebreaks=rbreaks)
+
 fig.update_yaxes(fixedrange=True, automargin=False, ticklabelstandoff=4)
 fig.update_yaxes(title_text="", row=1, col=1)
 fig.update_yaxes(title_text="", row=2, col=1, nticks=3)
@@ -1123,14 +1435,14 @@ touch_data = json.dumps(
     [
         [
             d.strftime("%Y-%m-%d"),
-            None if pd.isna(c) else round(float(c), 2),
-            None if pd.isna(e) else round(float(e), 2),
-            None if pd.isna(ch) else round(float(ch), 2),
-            None if pd.isna(cp) else round(float(cp), 2),
-            None if pd.isna(v) else int(round(float(v))),
-            None if pd.isna(p) else round(float(p), 1),
-            None if pd.isna(lo) else round(float(lo), 2),
-            None if pd.isna(hi) else round(float(hi), 2),
+            _safe_num(c, 2),
+            _safe_num(e, 2),
+            _safe_num(ch, 2),
+            _safe_num(cp, 2),
+            _safe_num(v, None),
+            _safe_num(p, 1),
+            _safe_num(lo, 2),
+            _safe_num(hi, 2),
         ]
         for d, c, e, ch, cp, v, p, lo, hi in zip(
             plot_df["date"],
@@ -1143,7 +1455,8 @@ touch_data = json.dumps(
             plot_df["Low"],
             plot_df["High"],
         )
-    ]
+    ],
+    allow_nan=False,
 )
 
 page_template = """<!DOCTYPE html>
@@ -1156,9 +1469,13 @@ page_template = """<!DOCTYPE html>
     -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
   #chart-wrap { position:relative; width:100%; }
   #pe-river-chart { position:relative; width:100% !important; }
+  #load-error {
+    display:none; padding:24px 16px; text-align:center;
+    font:14px/1.6 sans-serif; color:#888;
+  }
   #zoom-bar {
     position:absolute; left:50%; transform:translateX(-50%);
-    z-index:30; display:flex; align-items:center; gap:8px;
+    z-index:30; display:flex; align-items:center; gap:6px;
     padding:2px 6px; border-radius:16px;
     background:rgba(255,255,255,0.88);
     border:1px solid rgba(120,120,120,0.28);
@@ -1172,8 +1489,9 @@ page_template = """<!DOCTYPE html>
     -webkit-tap-highlight-color:transparent;
     white-space:nowrap;
   }
-  #zoom-bar button:hover { background:rgba(0,0,0,0.08); }
-  #zoom-bar button:active { background:rgba(0,0,0,0.16); }
+  #zoom-bar button:hover:not(:disabled) { background:rgba(0,0,0,0.08); }
+  #zoom-bar button:active:not(:disabled) { background:rgba(0,0,0,0.16); }
+  #zoom-bar button:disabled { opacity:0.35; cursor:not-allowed; }
   #touch-layer { display:none; position:absolute; z-index:20; touch-action:pan-y;
     -webkit-tap-highlight-color:transparent; }
   @media (pointer: coarse) { #touch-layer { display:block; } }
@@ -1182,14 +1500,41 @@ page_template = """<!DOCTYPE html>
   #dot { width:8px; height:8px; margin:-4px 0 0 -4px; border-radius:50%;
     background:#111; border:1px solid #fff; }
   #tip { top:4px; padding:6px 10px; border-radius:6px; background:rgba(255,255,255,.95);
-    border:1px solid #bbb; color:#111; font:12px/1.5 sans-serif; white-space:nowrap; }
+    border:1px solid #bbb; color:#111; font:12px/1.5 sans-serif; white-space:nowrap;
+    max-width:calc(100% - 8px); box-sizing:border-box; }
   .up { color:#e74c3c; font-weight:600; }
   .down { color:#27ae60; font-weight:600; }
+
+  @media (prefers-color-scheme: dark) {
+    #zoom-bar { background:rgba(36,39,46,0.90); border-color:rgba(255,255,255,0.22); }
+    #zoom-bar button { color:#f0f2f6; }
+    #zoom-bar button:hover:not(:disabled) { background:rgba(255,255,255,0.12); }
+    #zoom-bar button:active:not(:disabled) { background:rgba(255,255,255,0.22); }
+    #tip { background:rgba(36,39,46,0.95); border-color:#555; color:#f0f2f6; }
+    #vline { background:#aaa; }
+    #dot { background:#f0f2f6; border-color:#111; }
+  }
+  body.light-theme #zoom-bar { background:rgba(255,255,255,0.88); border-color:rgba(120,120,120,0.28); }
+  body.light-theme #zoom-bar button { color:#222; }
+  body.light-theme #zoom-bar button:hover:not(:disabled) { background:rgba(0,0,0,0.08); }
+  body.light-theme #zoom-bar button:active:not(:disabled) { background:rgba(0,0,0,0.16); }
+  body.light-theme #tip { background:rgba(255,255,255,0.95); border-color:#bbb; color:#111; }
+  body.light-theme #vline { background:#666; }
+  body.light-theme #dot { background:#111; border-color:#fff; }
+
+  body.dark-theme #zoom-bar { background:rgba(36,39,46,0.90); border-color:rgba(255,255,255,0.22); }
+  body.dark-theme #zoom-bar button { color:#f0f2f6; }
+  body.dark-theme #zoom-bar button:hover:not(:disabled) { background:rgba(255,255,255,0.12); }
+  body.dark-theme #zoom-bar button:active:not(:disabled) { background:rgba(255,255,255,0.22); }
+  body.dark-theme #tip { background:rgba(36,39,46,0.95); border-color:#555; color:#f0f2f6; }
+  body.dark-theme #vline { background:#aaa; }
+  body.dark-theme #dot { background:#f0f2f6; border-color:#111; }
 </style>
 </head>
 <body>
 <div id="chart-wrap">
   __CHART__
+  <div id="load-error">圖表元件（Plotly）載入逾時，請確認網路連線後重新整理頁面。</div>
   <div id="zoom-bar" style="display:none;">
     <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
     <button id="btn-zoom-out" type="button" title="以最右側為基準縮小">－ 縮小</button>
@@ -1201,15 +1546,41 @@ page_template = """<!DOCTYPE html>
   const DATA = __DATA__;
   const FREQ = "__FREQ__";
   const LONG_PRESS_MS = 250, TOLERANCE = 10;
+  const MAX_INIT_ATTEMPTS = 120;
+  let initAttempts = 0;
+  let lastMobileState = __IS_MOBILE__;
+
+  function syncTheme() {
+    try {
+      const bg = window.parent.getComputedStyle(window.parent.document.body).backgroundColor;
+      const m = bg && bg.match(/\d+/g);
+      if (m && m.length >= 3) {
+        const lum = 0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2]);
+        const isDark = lum < 128;
+        document.body.classList.toggle("dark-theme", isDark);
+        document.body.classList.toggle("light-theme", !isDark);
+      }
+    } catch (e) {}
+  }
 
   function init() {
     const gd = document.getElementById("pe-river-chart");
     const zoomBar = document.getElementById("zoom-bar");
+    const loadErr = document.getElementById("load-error");
     const btnIn = document.getElementById("btn-zoom-in");
     const btnOut = document.getElementById("btn-zoom-out");
     const btnReset = document.getElementById("btn-zoom-reset");
 
-    if (!gd || !gd._fullLayout || !gd._fullLayout.xaxis) return setTimeout(init, 80);
+    if (typeof Plotly === "undefined" || !gd || !gd._fullLayout || !gd._fullLayout.xaxis) {
+      initAttempts++;
+      if (initAttempts >= MAX_INIT_ATTEMPTS) {
+        if (loadErr) loadErr.style.display = "block";
+        return;
+      }
+      return setTimeout(init, 80);
+    }
+
+    syncTheme();
 
     const layer = document.createElement("div");
     layer.id = "touch-layer";
@@ -1221,7 +1592,15 @@ page_template = """<!DOCTYPE html>
     const total = DATA.length;
     let startIdx = 0;
 
+    function updateZoomButtons() {
+      const visible = total - startIdx;
+      btnIn.disabled = total <= 10 || visible <= 10;
+      btnOut.disabled = startIdx === 0;
+      btnReset.disabled = startIdx === 0;
+    }
+
     function applyZoomRange() {
+      updateZoomButtons();
       if (total < 2) return;
       const startDate = DATA[startIdx][0];
       const endDate = DATA[total - 1][0];
@@ -1258,19 +1637,26 @@ page_template = """<!DOCTYPE html>
 
     btnIn.addEventListener("click", function () {
       const visible = total - startIdx;
-      const nextVisible = Math.max(10, Math.round(visible * 0.65));
+      if (total <= 10 || visible <= 10) return;
+      let nextVisible = Math.round(visible * 0.65);
+      if (nextVisible >= visible) nextVisible = visible - 1;
+      nextVisible = Math.max(10, nextVisible);
       startIdx = Math.max(0, total - nextVisible);
       applyZoomRange();
     });
 
     btnOut.addEventListener("click", function () {
+      if (startIdx === 0) return;
       const visible = total - startIdx;
-      const nextVisible = Math.min(total, Math.round(visible / 0.65));
+      let nextVisible = Math.round(visible / 0.65);
+      if (nextVisible <= visible) nextVisible = visible + 1;
+      nextVisible = Math.min(total, nextVisible);
       startIdx = Math.max(0, total - nextVisible);
       applyZoomRange();
     });
 
     btnReset.addEventListener("click", function () {
+      if (startIdx === 0) return;
       startIdx = 0;
       applyZoomRange();
     });
@@ -1290,30 +1676,71 @@ page_template = """<!DOCTYPE html>
       });
 
       if (ya2) {
-        const gapMid = (ya._offset + ya._length + ya2._offset) / 2;
-        zoomBar.style.top = Math.round(gapMid - (zoomBar.offsetHeight / 2 || 13)) + "px";
+        // 先設為 flex 再量測 offsetHeight，確保首次定位準確
         zoomBar.style.display = "flex";
+        const gapMid = (ya._offset + ya._length + ya2._offset) / 2;
+        const barH = zoomBar.offsetHeight || 26;
+        zoomBar.style.top = Math.round(gapMid - barH / 2) + "px";
       }
     }
 
+    function syncFrameHeight() {
+      try {
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const wantMobile = vw <= 640;
+        if (wantMobile === lastMobileState) return;
+        lastMobileState = wantMobile;
+        const h = wantMobile ? 480 : 600;
+        const b = wantMobile ? 72 : 60;
+        const ly = wantMobile ? -0.09 : -0.08;
+        const lfs = wantMobile ? 10 : 12;
+        Plotly.relayout(gd, {
+          height: h,
+          "margin.b": b,
+          "legend.y": ly,
+          "legend.font.size": lfs
+        });
+        if (window.frameElement) {
+          window.frameElement.style.height = h + "px";
+        }
+      } catch (e) {}
+    }
+
+    let resizeTimer = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(syncFrameHeight, 150);
+    });
+
+    updateZoomButtons();
     placeOverlays();
-    gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); });
+    syncFrameHeight();
+    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); placeOverlays(); });
 
     function show() {
+      if (!DATA.length) return;
       const xa = gd._fullLayout.xaxis, ya = gd._fullLayout.yaxis;
       const px = lastX - layer.getBoundingClientRect().left;
       if (!xs) xs = DATA.map(function (row) { return xa.l2p(xa.d2l(row[0])); });
       if (!xs.length) return;
-      let lo = startIdx, hi = xs.length - 1;
+      let lo = Math.min(startIdx, xs.length - 1), hi = xs.length - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
         if (xs[mid] < px) lo = mid + 1; else hi = mid;
       }
       if (lo > startIdx && px - xs[lo - 1] < xs[lo] - px) lo--;
       const best = DATA[lo], bx = xs[lo];
-      vline.style.left = dot.style.left = bx + "px";
-      dot.style.top = ya.l2p(best[1]) + "px";
+      vline.style.left = bx + "px";
 
+      if (best[1] !== null && isFinite(best[1])) {
+        dot.style.left = bx + "px";
+        dot.style.top = ya.l2p(best[1]) + "px";
+        dot.style.display = "block";
+      } else {
+        dot.style.display = "none";
+      }
+
+      const closeStr = best[1] === null ? "—" : best[1].toFixed(2) + " 元";
       let chgHtml = "—";
       if (best[3] !== null && best[4] !== null) {
         const sign = best[3] > 0 ? "+" : "";
@@ -1329,13 +1756,16 @@ page_template = """<!DOCTYPE html>
 
       tip.innerHTML =
         "<b>" + best[0] + "</b><br>" +
-        "收盤：" + best[1].toFixed(2) + " 元<br>" +
+        "收盤：" + closeStr + "<br>" +
         FREQ + "漲跌：" + chgHtml + "<br>" +
         "成交量：" + volStr + "<br>" +
         "近4季EPS：" + epsStr + "｜倍率：" + peStr;
 
-      vline.style.display = dot.style.display = tip.style.display = "block";
-      tip.style.left = Math.max(0, bx > xa._length / 2 ? bx - tip.offsetWidth - 12 : bx + 12) + "px";
+      // 先顯示以取得正確 offsetWidth，再夾限左右邊界防止裁切
+      vline.style.display = tip.style.display = "block";
+      const preferredLeft = bx > xa._length / 2 ? bx - tip.offsetWidth - 12 : bx + 12;
+      const maxLeft = Math.max(0, xa._length - tip.offsetWidth);
+      tip.style.left = Math.min(maxLeft, Math.max(0, preferredLeft)) + "px";
     }
 
     function hide() {
@@ -1378,18 +1808,19 @@ full_page_html = (
     .replace("__CHART__", chart_html)
     .replace("__DATA__", touch_data)
     .replace("__FREQ__", freq_label)
+    .replace("__IS_MOBILE__", "true" if is_mobile else "false")
 )
 
-components.html(full_page_html, height=chart_height + 6, scrolling=False)
+components.html(full_page_html, height=chart_height, scrolling=False)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
-if not df_events.empty:
-    with st.expander(f"🔄 偵測到的股本變動事件（共 {len(df_events)} 筆）"):
-        ev_df = df_events.copy()
+if not df_events_status.empty:
+    with st.expander(f"🔄 偵測到的股本變動事件（共 {len(df_events_status)} 筆，已套用 {applied_ev_count} 筆）"):
+        ev_df = df_events_status[["date", "type", "factor", "status"]].copy()
         ev_df["date"] = pd.to_datetime(ev_df["date"]).dt.strftime("%Y-%m-%d")
         ev_df["factor"] = ev_df["factor"].map(lambda x: f"{x:.4f}x")
-        ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子"]
+        ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子", "套用狀態"]
         st.dataframe(
             ev_df.sort_values("生效／除權日期", ascending=False),
             use_container_width=True,
@@ -1397,88 +1828,132 @@ if not df_events.empty:
         )
 
 with st.expander("📋 財報(EPS=每股獲利)"):
-    # 只保留表格右上角的「眼睛（顯示/隱藏欄位）」按鈕，隱藏搜尋、下載、全螢幕等其餘按鈕
-    st.markdown(
-        """
-        <style>
-          [data-testid="stElementToolbar"] button:not([aria-label*="column" i]):not([aria-label*="Column" i]):not([aria-label*="欄"]):not([title*="column" i]):not([title*="欄"]) {
-            display: none !important;
-          }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    if enable_adj and not df_events.empty:
-        show_df = df_eps_ttm[
-            [
-                "quarter_key",
-                "eps",
-                "eps_ttm",
-                "eps_raw",
-                "eps_qoq_pct",
-                "eps_yoy_pct",
-                "date",
-                "available_date",
-            ]
-        ].copy()
-        show_df["eps_qoq_pct"] = show_df["eps_qoq_pct"].map(_format_pct)
-        show_df["eps_yoy_pct"] = show_df["eps_yoy_pct"].map(_format_pct)
-        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-        show_df.columns = [
-            "季度",
-            "還原單季EPS",
-            "近四季EPS",
-            "原始單季EPS",
-            "月增",
-            "年增",
-            "財報期間截止日",
-            "保守估計可取得日",
-        ]
-        default_cols = ["季度", "還原單季EPS", "近四季EPS", "原始單季EPS", "月增", "年增"]
-    else:
-        show_df = df_eps_ttm[
-            [
-                "quarter_key",
-                "eps",
-                "eps_ttm",
-                "eps_qoq_pct",
-                "eps_yoy_pct",
-                "date",
-                "available_date",
-            ]
-        ].copy()
-        show_df["eps_qoq_pct"] = show_df["eps_qoq_pct"].map(_format_pct)
-        show_df["eps_yoy_pct"] = show_df["eps_yoy_pct"].map(_format_pct)
-        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-        show_df.columns = [
-            "季度",
-            "單季EPS",
-            "近四季EPS",
-            "月增",
-            "年增",
-            "財報期間截止日",
-            "保守估計可取得日",
-        ]
-        default_cols = ["季度", "單季EPS", "近四季EPS", "月增", "年增"]
+    # 使用獨立容器 key，確保隱藏工具列按鈕的 CSS 只作用於此表，不影響上方股本變動表
+    try:
+        eps_container = st.container(key="eps_table_box")
+    except TypeError:
+        eps_container = st.container()
 
-    st.dataframe(
-        show_df.sort_values("財報期間截止日", ascending=False),
-        column_order=default_cols,
-        use_container_width=True,
-        hide_index=True,
-    )
+    with eps_container:
+        st.markdown(
+            """
+            <style>
+              .st-key-eps_table_box [data-testid="stElementToolbar"] [data-testid="stElementToolbarButton"]:not(:has([aria-label*="column" i], [aria-label*="欄"], [title*="column" i], [title*="欄"])):not([aria-label*="column" i]):not([aria-label*="欄"]) {
+                display: none !important;
+              }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        has_any_note = df_eps_all["eps_note"].ne("").any()
+
+        if eps_adjusted:
+            show_df = df_eps_all[
+                [
+                    "quarter_key",
+                    "eps",
+                    "eps_ttm",
+                    "eps_raw",
+                    "eps_qoq_pct",
+                    "eps_yoy_pct",
+                    "eps_note",
+                    "date",
+                    "available_date",
+                ]
+            ].copy()
+            show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
+            show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
+            show_df.columns = [
+                "季度",
+                "還原單季EPS",
+                "近四季EPS",
+                "原始單季EPS",
+                "季增",
+                "年增",
+                "損益備註",
+                "財報期間截止日",
+                "保守估計可取得日",
+            ]
+            default_cols = ["季度", "還原單季EPS", "近四季EPS", "原始單季EPS", "季增", "年增"]
+            col_config = {
+                "還原單季EPS": st.column_config.NumberColumn("還原單季EPS", format="%.2f"),
+                "近四季EPS": st.column_config.NumberColumn("近四季EPS", format="%.2f"),
+                "原始單季EPS": st.column_config.NumberColumn("原始單季EPS", format="%.2f"),
+                "季增": st.column_config.NumberColumn(
+                    "季增",
+                    format="%.1f%%",
+                    help="單季 EPS 相較前一連續季度成長率（基期 ≤ 0 時空白，詳見損益備註）。",
+                ),
+                "年增": st.column_config.NumberColumn(
+                    "年增",
+                    format="%.1f%%",
+                    help="單季 EPS 相較去年同季成長率（基期 ≤ 0 時空白，詳見損益備註）。",
+                ),
+            }
+        else:
+            show_df = df_eps_all[
+                [
+                    "quarter_key",
+                    "eps",
+                    "eps_ttm",
+                    "eps_qoq_pct",
+                    "eps_yoy_pct",
+                    "eps_note",
+                    "date",
+                    "available_date",
+                ]
+            ].copy()
+            show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
+            show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
+            show_df.columns = [
+                "季度",
+                "單季EPS",
+                "近四季EPS",
+                "季增",
+                "年增",
+                "損益備註",
+                "財報期間截止日",
+                "保守估計可取得日",
+            ]
+            default_cols = ["季度", "單季EPS", "近四季EPS", "季增", "年增"]
+            col_config = {
+                "單季EPS": st.column_config.NumberColumn("單季EPS", format="%.2f"),
+                "近四季EPS": st.column_config.NumberColumn("近四季EPS", format="%.2f"),
+                "季增": st.column_config.NumberColumn(
+                    "季增",
+                    format="%.1f%%",
+                    help="單季 EPS 相較前一連續季度成長率（基期 ≤ 0 時空白，詳見損益備註）。",
+                ),
+                "年增": st.column_config.NumberColumn(
+                    "年增",
+                    format="%.1f%%",
+                    help="單季 EPS 相較去年同季成長率（基期 ≤ 0 時空白，詳見損益備註）。",
+                ),
+            }
+
+        if has_any_note:
+            default_cols.append("損益備註")
+
+        st.dataframe(
+            show_df.sort_values("財報期間截止日", ascending=False),
+            column_order=default_cols,
+            column_config=col_config,
+            use_container_width=True,
+            hide_index=True,
+        )
 
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
+        - 配股還原因子預設按台股常見 10 元面額計算；若個股採彈性面額或曾變更面額，或財報比較期已由 FinMind 預先追溯重編，建議切換「原始數據」交叉核對以避免重複還原或比例誤差。
+        - 現金減資的參考價同時含退還現金影響，程式不會自動套用至 EPS 與成交量，僅於股本變動事件表中列示提醒。
         - 週期切換：日線為每日 K 棒；周線以每週（至週五）聚合 OHLC 與加總成交量；月線以每月聚合 OHLC 與加總成交量。
         - 顏色定義：主圖 K 棒與下方成交量柱狀圖皆採台股習慣的「紅漲綠跌」。
-        - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢，且圖表顯示倍率與線條基準一致；若需嚴謹回測當時估值，請切換至「階梯狀」。
-        - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
-        - 財報表內的「月增」為該季 EPS 相較前一連續季度之成長率；「年增」為相較去年同季之成長率（遇缺季或前期為 0 時顯示「—」）。
+        - 線條樣式：預設「平滑曲線」依連續季度做時間線性內插（不含晚於最新股價日之財報，且不使用 spline 過衝），上方指標卡、分位數倍數、虧損灰底與圖表提示框皆與線條基準完全一致；若需嚴謹回測各公告時點估值，請切換至「階梯狀」。
+        - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM；財報明細表保留所有已抓取季度（含缺 TTM 的前 3 季）。
+        - 財報表內的「季增」為單季 EPS 相較前一連續季度之成長率；「年增」為相較去年同季之成長率（缺季或基期 EPS ≤ 0 時保留空白，並於「損益備註」標示虧轉盈／盈轉虧／虧損擴大或縮小）。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
         - 本益比只適用於正 EPS；虧損期間（TTM EPS ≤ 0）不繪製河流，並於主圖背景以淡灰底色區塊標示。
