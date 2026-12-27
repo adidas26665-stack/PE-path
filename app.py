@@ -884,7 +884,7 @@ fig.add_trace(
         customdata=list(zip(eps_texts, pe_texts)),
         hovertemplate=(
             "收盤價：%{y:.2f} 元<br>"
-            "近4季ESP：%{customdata[0]}<br>"
+            "近4季EPS：%{customdata[0]}<br>"
             "倍率：%{customdata[1]}"
             "<extra></extra>"
         ),
