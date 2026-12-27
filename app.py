@@ -170,7 +170,7 @@ def apply_smooth_eps(
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_tw_stock_list() -> pd.DataFrame:
-    """取得台股清單（stock_id 與 stock_name），快取 24 小時供搜尋與顯示中文名稱。"""
+    """取得台股清單（stock_id 與 stock_name），快取 24 小時供即時搜尋與顯示中文名稱。"""
     try:
         api = DataLoader()
         df_info = api.taiwan_stock_info()
@@ -188,40 +188,31 @@ def fetch_tw_stock_list() -> pd.DataFrame:
     return pd.DataFrame(columns=["stock_id", "stock_name"])
 
 
-def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str, pd.DataFrame]:
-    """
-    解析使用者輸入的台股代號或中文關鍵字。
-    回傳：(stock_id, stock_name, matches_df)
-    """
+def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
+    """備援解析：當台股清單無法載入或使用者直接輸入代號時解析代號與名稱。"""
     kw = keyword.strip()
     if not kw:
-        return "", "", pd.DataFrame()
+        return "", ""
 
-    # 若為純數字，直接視為股票代號
     if kw.isdigit():
         name = ""
         if not df_info.empty:
             row = df_info.loc[df_info["stock_id"] == kw]
             if not row.empty:
                 name = str(row.iloc[0]["stock_name"]).strip()
-        return kw, name, pd.DataFrame()
+        return kw, name
 
-    # 若為中文/文字關鍵字，搜尋 stock_name
-    if df_info.empty:
-        return "", "", pd.DataFrame()
+    if not df_info.empty:
+        exact = df_info.loc[df_info["stock_name"].str.strip() == kw]
+        if not exact.empty:
+            return str(exact.iloc[0]["stock_id"]), str(exact.iloc[0]["stock_name"])
+        matches = df_info.loc[
+            df_info["stock_name"].str.contains(kw, case=False, na=False)
+        ]
+        if not matches.empty:
+            return str(matches.iloc[0]["stock_id"]), str(matches.iloc[0]["stock_name"])
 
-    # 優先找完全相符
-    exact = df_info.loc[df_info["stock_name"].str.strip() == kw]
-    if not exact.empty:
-        return str(exact.iloc[0]["stock_id"]), str(exact.iloc[0]["stock_name"]), exact
-
-    # 再找包含關鍵字（最多取 20 筆）
-    matches = df_info.loc[
-        df_info["stock_name"].str.contains(kw, case=False, na=False)
-    ].head(20)
-    if len(matches) == 1:
-        return str(matches.iloc[0]["stock_id"]), str(matches.iloc[0]["stock_name"]), matches
-    return "", "", matches
+    return "", ""
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -287,62 +278,6 @@ def fetch_tw_stock(stock_id: str, years: int):
 
 
 # --------------------------- 側邊欄查詢 ---------------------------
-
-with st.sidebar:
-    st.header("⚙️ 查詢設定")
-
-    with st.form("stock_query_form"):
-        keyword_input = st.text_input(
-            "台股搜尋",
-            value="2330",
-            help="可輸入股票代號（如 2330、2308）或中文名稱（如 台積電、台達電）。",
-        ).strip()
-        years = st.slider("檢視年數", min_value=2, max_value=10, value=5)
-        band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
-        run_btn = st.form_submit_button(
-            "產生河流圖",
-            type="primary",
-            use_container_width=True,
-        )
-
-# 僅在送出表單時更新查詢條件，避免每次調整元件都重新呼叫 API。
-if run_btn:
-    st.session_state["query"] = {
-        "keyword": keyword_input,
-        "years": years,
-        "band_count": band_count,
-    }
-
-query = st.session_state.get("query")
-
-if not query:
-    st.info("請在左側「台股搜尋」輸入代號或中文名稱，再按「產生河流圖」。")
-    st.stop()
-
-keyword = query["keyword"]
-years = query["years"]
-band_count = query["band_count"]
-
-if not keyword:
-    st.warning("請輸入台股代號或中文名稱。")
-    st.stop()
-
-df_stock_list = fetch_tw_stock_list()
-symbol, stock_name, matches = resolve_stock_query(keyword, df_stock_list)
-
-if not symbol:
-    if matches.empty:
-        st.error(f"找不到符合「{keyword}」的台股，請確認代號或中文關鍵字。")
-        st.stop()
-    # 多筆符合時提供選單讓使用者挑選
-    options = [f"{r.stock_id} {r.stock_name}" for r in matches.itertuples()]
-    selected = st.selectbox(
-        f"找到多筆符合「{keyword}」的股票，請選擇要檢視的標的：",
-        options,
-    )
-    symbol, stock_name = selected.split(" ", 1)
-
-display_title = f"{symbol} {stock_name}".strip()
 
 df_stock_list = fetch_tw_stock_list()
 
@@ -413,7 +348,7 @@ if not selected:
 if " " in selected:
     symbol, stock_name = selected.split(" ", 1)
 else:
-    symbol, stock_name, _ = resolve_stock_query(selected, df_stock_list)
+    symbol, stock_name = resolve_stock_query(selected, df_stock_list)
 
 if not symbol:
     st.error(f"找不到符合「{selected}」的台股。")
