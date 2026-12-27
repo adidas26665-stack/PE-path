@@ -450,7 +450,7 @@ metrics_html = f"""
   }}
   .metric-value {{
     font-size: 0.9rem;
-    font-weight: 400;
+    font-weight: 600;
     opacity: 0.85;
     line-height: 1.3;
   }}
