@@ -344,6 +344,83 @@ if not symbol:
 
 display_title = f"{symbol} {stock_name}".strip()
 
+df_stock_list = fetch_tw_stock_list()
+
+if not df_stock_list.empty:
+    # 組成「2330 台積電」格式的下拉選項清單
+    stock_options = (
+        df_stock_list["stock_id"].str.strip()
+        + " "
+        + df_stock_list["stock_name"].str.strip()
+    ).tolist()
+    default_idx = next(
+        (i for i, opt in enumerate(stock_options) if opt.startswith("2330 ")),
+        0,
+    )
+else:
+    stock_options = []
+
+with st.sidebar:
+    st.header("⚙️ 查詢設定")
+
+    if stock_options:
+        # selectbox 原生支援打字即時搜尋（輸入「南」就會即時列出南亞、南亞科、南電）
+        selected_stock = st.selectbox(
+            "台股搜尋",
+            options=stock_options,
+            index=default_idx,
+            placeholder="輸入代號或中文關鍵字（如：南、2330）",
+            help="輸入任一字或代號即可即時篩選台股並點選。",
+        )
+    else:
+        selected_stock = st.text_input(
+            "台股搜尋",
+            value="2330",
+            help="台股清單暫時無法載入，請直接輸入股票代號。",
+        ).strip()
+
+    years = st.slider("檢視年數", min_value=2, max_value=10, value=5)
+    band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
+    run_btn = st.button(
+        "產生河流圖",
+        type="primary",
+        use_container_width=True,
+    )
+
+# 僅在按下按鈕時更新查詢條件，避免打字篩選時重複呼叫 FinMind API
+if run_btn:
+    st.session_state["query"] = {
+        "selected": selected_stock,
+        "years": years,
+        "band_count": band_count,
+    }
+
+query = st.session_state.get("query")
+
+if not query:
+    st.info("請在左側「台股搜尋」輸入代號或中文關鍵字並點選股票，再按「產生河流圖」。")
+    st.stop()
+
+selected = query["selected"].strip()
+years = query["years"]
+band_count = query["band_count"]
+
+if not selected:
+    st.warning("請先選擇一檔台股。")
+    st.stop()
+
+# 從「2330 台積電」拆解出代號與名稱
+if " " in selected:
+    symbol, stock_name = selected.split(" ", 1)
+else:
+    symbol, stock_name, _ = resolve_stock_query(selected, df_stock_list)
+
+if not symbol:
+    st.error(f"找不到符合「{selected}」的台股。")
+    st.stop()
+
+display_title = f"{symbol} {stock_name}".strip()
+
 with st.spinner(f"正在抓取 {display_title} 的股價與財報資料..."):
     df_price, df_eps, err = fetch_tw_stock(symbol, years)
 
@@ -576,7 +653,7 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=35, r=4, t=18, b=80),
+    margin=dict(l=34, r=4, t=18, b=80),
     height=520,
 )
 # 鎖定 X/Y 軸縮放，並貼齊左側減少留白
