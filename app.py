@@ -1383,6 +1383,7 @@ with st.expander("📋 財報(EPS=每股獲利)"):
             "財報期間截止日",
             "保守估計可取得日",
         ]
+        default_cols = ["季度", "還原單季EPS", "近四季EPS", "原始單季EPS"]
     else:
         show_df = df_eps_ttm[
             ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
@@ -1396,8 +1397,11 @@ with st.expander("📋 財報(EPS=每股獲利)"):
             "財報期間截止日",
             "保守估計可取得日",
         ]
+        default_cols = ["季度", "單季EPS", "近四季EPS"]
+
     st.dataframe(
         show_df.sort_values("財報期間截止日", ascending=False),
+        column_order=default_cols,
         use_container_width=True,
         hide_index=True,
     )
