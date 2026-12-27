@@ -2,10 +2,10 @@
 
 import inspect
 import json
-import os
 import traceback
 from datetime import date
 from html import escape as html_escape
+from importlib.metadata import version as pkg_version
 from dateutil.relativedelta import relativedelta
 
 import numpy as np
@@ -458,36 +458,38 @@ def find_loss_intervals(
     return intervals
 
 
-def _format_event_error(
+def _build_event_error(
     label: str,
     fn,
     exc: Exception,
     df_cols: list[str] | None = None,
-) -> str:
-    """組合事件抓取錯誤訊息；附上完整例外內容，遇 TypeError 時一併附上 FinMind 版本、參數簽名、回傳欄位與錯誤位置。"""
-    msg = f"{label}抓取失敗（{type(exc).__name__}: {exc}）"
-    if isinstance(exc, TypeError):
-        try:
-            import importlib.metadata
+    kwargs: dict | None = None,
+    sig_text: str | None = None,
+) -> dict:
+    """組合股本變動事件抓取錯誤的結構化診斷資訊（供畫面折疊展開）。"""
+    try:
+        fm_ver = pkg_version("FinMind")
+    except Exception:
+        fm_ver = "unknown"
 
-            fm_ver = importlib.metadata.version("FinMind")
-        except Exception:
-            fm_ver = "未知"
+    if sig_text is None:
         try:
-            sig = str(inspect.signature(fn)) if fn is not None else "無法讀取"
+            sig_text = str(inspect.signature(fn)) if fn is not None else "unknown"
         except Exception:
-            sig = "無法讀取"
-        tb_lines = [
-            f"{os.path.basename(frame.filename)}:{frame.lineno} ({frame.name}) -> {frame.line or ''}"
-            for frame in traceback.extract_tb(exc.__traceback__)[-4:]
-        ]
-        msg += f"\n  FinMind 版本：{fm_ver}"
-        msg += f"\n  參數簽名：{sig}"
-        if df_cols is not None:
-            msg += f"\n  回傳欄位：{df_cols}"
-        if tb_lines:
-            msg += "\n  錯誤位置：\n    " + "\n    ".join(tb_lines)
-    return msg
+            sig_text = "unknown"
+
+    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+    return {
+        "label": label,
+        "type": type(exc).__name__,
+        "message": str(exc),
+        "finmind_version": fm_ver,
+        "signature": sig_text,
+        "kwargs": kwargs if kwargs is not None else {},
+        "columns": df_cols,
+        "traceback": tb_text,
+    }
 
 
 # --------------------------- 台股資料抓取 ---------------------------
@@ -574,22 +576,138 @@ def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
     return "", ""
 
 
+def fetch_split_events_safe(
+    api: DataLoader,
+    stock_id: str,
+    start_date: str,
+) -> tuple[pd.DataFrame, dict | None]:
+    """安全抓取股票分割事件；回傳 (split_df, error_info)，error_info 為 None 代表成功。"""
+    empty_df = pd.DataFrame(columns=["date", "factor"])
+    fn = getattr(api, "taiwan_stock_split_price", None)
+    sig_text = "unknown"
+    kwargs: dict = {}
+    split_cols: list[str] | None = None
+
+    try:
+        if fn is None:
+            raise AttributeError("DataLoader 找不到 taiwan_stock_split_price 方法")
+
+        sig = inspect.signature(fn)
+        sig_text = str(sig)
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        accepted_kw = {
+            name
+            for name, p in params.items()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
+
+        passed_stock_arg = False
+        if "stock_id" in accepted_kw:
+            kwargs["stock_id"] = str(stock_id)
+            passed_stock_arg = True
+        elif "data_id" in accepted_kw:
+            kwargs["data_id"] = str(stock_id)
+            passed_stock_arg = True
+        elif has_var_kw:
+            kwargs["stock_id"] = str(stock_id)
+            passed_stock_arg = True
+
+        if "start_date" in accepted_kw or has_var_kw:
+            kwargs["start_date"] = str(start_date)
+
+        if (
+            "end_date" in accepted_kw
+            and params["end_date"].default is inspect.Parameter.empty
+        ):
+            kwargs["end_date"] = date.today().strftime("%Y-%m-%d")
+
+        df_split = fn(**kwargs)
+        split_cols = (
+            [str(c) for c in df_split.columns]
+            if isinstance(df_split, pd.DataFrame)
+            else [f"非DataFrame({type(df_split).__name__})"]
+        )
+
+        if not isinstance(df_split, pd.DataFrame):
+            raise TypeError(
+                f"taiwan_stock_split_price 回傳非 DataFrame：{type(df_split).__name__}"
+            )
+        if df_split.empty:
+            return empty_df, None
+
+        df_split = df_split.loc[:, ~df_split.columns.duplicated()].copy()
+
+        # 若 API 簽名不接受 stock_id/data_id 而回傳全市場資料，需自行過濾目標股票
+        if not passed_stock_arg:
+            target_id = str(stock_id).strip()
+            if "stock_id" in df_split.columns:
+                df_split = df_split.loc[
+                    df_split["stock_id"].astype(str).str.strip() == target_id
+                ].copy()
+            elif "data_id" in df_split.columns:
+                df_split = df_split.loc[
+                    df_split["data_id"].astype(str).str.strip() == target_id
+                ].copy()
+            else:
+                raise ValueError(
+                    f"回傳資料未含 stock_id/data_id 欄位，無法識別目標股票（實際欄位：{split_cols}）"
+                )
+            if df_split.empty:
+                return empty_df, None
+
+        required_cols = {"date", "before_price", "after_price"}
+        if not required_cols.issubset(df_split.columns):
+            missing = sorted(required_cols - set(df_split.columns))
+            raise ValueError(f"缺少必要欄位：{missing}（實際欄位：{split_cols}）")
+
+        dates = pd.to_datetime(df_split["date"], errors="coerce")
+        before = pd.to_numeric(df_split["before_price"], errors="coerce").astype(float)
+        after = pd.to_numeric(df_split["after_price"], errors="coerce").astype(float)
+
+        valid = dates.notna() & np.isfinite(before) & np.isfinite(after) & (after > 0)
+        if not valid.any():
+            return empty_df, None
+
+        out = pd.DataFrame(
+            {
+                "date": dates.loc[valid],
+                "factor": (before.loc[valid] / after.loc[valid]).astype(float),
+            }
+        )
+        return out.sort_values("date").reset_index(drop=True), None
+
+    except Exception as exc:
+        return empty_df, _build_event_error(
+            "股票分割事件",
+            fn,
+            exc,
+            df_cols=split_cols,
+            kwargs=kwargs,
+            sig_text=sig_text,
+        )
+
+
 def fetch_share_adjustment_events(
     api: DataLoader,
     stock_id: str,
     start_date: str,
-) -> tuple[pd.DataFrame, list[str]]:
-    """安全抓取配股、股票分割、減資等事件，並回傳詳細異常訊息以便診斷。"""
+) -> tuple[pd.DataFrame, list[dict]]:
+    """安全抓取配股、股票分割、減資等事件，並回傳結構化診斷資訊。"""
     records = []
-    warnings: list[str] = []
+    warnings: list[dict] = []
 
     div_fn = getattr(api, "taiwan_stock_dividend", None)
     div_cols: list[str] | None = None
+    div_kwargs = {"stock_id": stock_id, "start_date": start_date}
     try:
-        df_div = div_fn(
-            stock_id=stock_id,
-            start_date=start_date,
-        )
+        df_div = div_fn(**div_kwargs)
         div_cols = (
             [str(c) for c in df_div.columns]
             if isinstance(df_div, pd.DataFrame)
@@ -624,57 +742,32 @@ def fetch_share_adjustment_events(
                         }
                     )
     except Exception as exc:
-        warnings.append(_format_event_error("配股事件", div_fn, exc, div_cols))
+        warnings.append(
+            _build_event_error("配股事件", div_fn, exc, df_cols=div_cols, kwargs=div_kwargs)
+        )
 
-    if hasattr(api, "taiwan_stock_split_price"):
-        split_fn = api.taiwan_stock_split_price
-        split_cols: list[str] | None = None
-        try:
-            df_split = split_fn(
-                stock_id=stock_id,
-                start_date=start_date,
-            )
-            split_cols = (
-                [str(c) for c in df_split.columns]
-                if isinstance(df_split, pd.DataFrame)
-                else [f"非DataFrame({type(df_split).__name__})"]
-            )
-            if df_split is not None and not df_split.empty:
-                for row in df_split.itertuples():
-                    dt = pd.to_datetime(getattr(row, "date", None), errors="coerce")
-                    b_px = pd.to_numeric(
-                        getattr(row, "before_price", np.nan), errors="coerce"
-                    )
-                    a_px = pd.to_numeric(
-                        getattr(row, "after_price", np.nan), errors="coerce"
-                    )
-                    if (
-                        pd.notna(dt)
-                        and np.isfinite(b_px)
-                        and np.isfinite(a_px)
-                        and a_px > 0
-                    ):
-                        factor = float(b_px / a_px)
-                        if abs(factor - 1.0) > 0.01:
-                            records.append(
-                                {
-                                    "date": dt,
-                                    "type": f"股票分割/面額變更 ({factor:.2f}x)",
-                                    "factor": factor,
-                                    "apply_auto": True,
-                                }
-                            )
-        except Exception as exc:
-            warnings.append(_format_event_error("股票分割事件", split_fn, exc, split_cols))
+    split_df, split_err = fetch_split_events_safe(api, stock_id, start_date)
+    if split_err:
+        warnings.append(split_err)
+    elif not split_df.empty:
+        for row in split_df.itertuples(index=False):
+            factor = float(row.factor)
+            if np.isfinite(factor) and abs(factor - 1.0) > 0.01:
+                records.append(
+                    {
+                        "date": row.date,
+                        "type": f"股票分割/面額變更 ({factor:.2f}x)",
+                        "factor": factor,
+                        "apply_auto": True,
+                    }
+                )
 
     if hasattr(api, "taiwan_stock_capital_reduction_reference_price"):
         red_fn = api.taiwan_stock_capital_reduction_reference_price
         red_cols: list[str] | None = None
+        red_kwargs = {"stock_id": stock_id, "start_date": start_date}
         try:
-            df_red = red_fn(
-                stock_id=stock_id,
-                start_date=start_date,
-            )
+            df_red = red_fn(**red_kwargs)
             red_cols = (
                 [str(c) for c in df_red.columns]
                 if isinstance(df_red, pd.DataFrame)
@@ -730,7 +823,9 @@ def fetch_share_adjustment_events(
                                     }
                                 )
         except Exception as exc:
-            warnings.append(_format_event_error("減資事件", red_fn, exc, red_cols))
+            warnings.append(
+                _build_event_error("減資事件", red_fn, exc, df_cols=red_cols, kwargs=red_kwargs)
+            )
 
     if not records:
         return pd.DataFrame(columns=["date", "type", "factor", "apply_auto"]), warnings
@@ -1013,8 +1108,27 @@ if err:
     st.stop()
 
 if event_warnings:
-    st.warning("⚠️ 股本變動事件抓取未完全成功，還原結果可能不完整，詳細錯誤如下：")
-    st.code("\n\n".join(event_warnings), language="text")
+    for err_info in event_warnings:
+        if isinstance(err_info, dict):
+            label = err_info.get("label", "股本變動事件")
+            st.warning(
+                f"{label}抓取失敗（{err_info['type']}：{err_info['message']}）"
+            )
+            with st.expander(f"查看{label} API 除錯資訊", expanded=False):
+                cols_text = (
+                    ", ".join(err_info["columns"])
+                    if isinstance(err_info.get("columns"), list)
+                    else str(err_info.get("columns", "unknown"))
+                )
+                st.text(
+                    f"FinMind: {err_info.get('finmind_version', 'unknown')}\n"
+                    f"Signature: {err_info.get('signature', 'unknown')}\n"
+                    f"Kwargs: {err_info.get('kwargs', {})}\n"
+                    f"Columns: {cols_text}\n\n"
+                    f"{err_info.get('traceback', '')}"
+                )
+        else:
+            st.warning(str(err_info))
 
 if df_eps_raw is None or df_eps_raw.empty:
     st.error("沒有可用的 EPS 資料。")
