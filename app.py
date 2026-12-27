@@ -170,19 +170,41 @@ def apply_smooth_eps(
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_tw_stock_list() -> pd.DataFrame:
-    """取得台股清單（stock_id 與 stock_name），快取 24 小時供即時搜尋與顯示中文名稱。"""
+    """取得台股清單（僅保留一般 4 碼普通股，排除權證、ETF、債券、期貨、特別股等）。"""
     try:
         api = DataLoader()
         df_info = api.taiwan_stock_info()
         if df_info is not None and not df_info.empty:
-            cols = [c for c in ["stock_id", "stock_name"] if c in df_info.columns]
-            if len(cols) == 2:
-                return (
-                    df_info[cols]
-                    .astype(str)
-                    .drop_duplicates("stock_id", keep="first")
-                    .reset_index(drop=True)
+            df_info = df_info.copy()
+            df_info["stock_id"] = df_info["stock_id"].astype(str).str.strip()
+            df_info["stock_name"] = df_info["stock_name"].astype(str).str.strip()
+
+            # 1. 只保留純 4 碼數字的普通股（自動排除 710534 權證、00xxx ETF、00679B 債券、2881A 特別股等）
+            mask = df_info["stock_id"].str.match(r"^\d{4}$")
+            mask &= ~df_info["stock_id"].str.startswith("00")
+
+            # 2. 若有產業別欄位，進一步排除非個股類別
+            if "industry_category" in df_info.columns:
+                cat = df_info["industry_category"].astype(str)
+                mask &= ~cat.str.contains(
+                    "ETF|ETN|指數|受益證券|存託憑證|大盤|權證|債券",
+                    case=False,
+                    na=False,
                 )
+
+            # 3. 排除名稱中明顯屬於 ETF、債券、期貨、權證、特別股的標的
+            mask &= ~df_info["stock_name"].str.contains(
+                "ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特|購\\d+|售\\d+|展\\d+",
+                case=False,
+                na=False,
+            )
+
+            return (
+                df_info.loc[mask, ["stock_id", "stock_name"]]
+                .drop_duplicates("stock_id", keep="first")
+                .sort_values("stock_id")
+                .reset_index(drop=True)
+            )
     except Exception:
         pass
     return pd.DataFrame(columns=["stock_id", "stock_name"])
@@ -305,7 +327,7 @@ with st.sidebar:
             options=stock_options,
             index=default_idx,
             placeholder="輸入代號或中文關鍵字（如：南、2330）",
-            help="輸入任一字或代號即可即時篩選台股並點選。",
+            help="點選輸入框會自動清空舊內容，輸入任一字或代號即可即時篩選台股。",
         )
     else:
         selected_stock = st.text_input(
@@ -313,6 +335,46 @@ with st.sidebar:
             value="2330",
             help="台股清單暫時無法載入，請直接輸入股票代號。",
         ).strip()
+
+    # 注入 JS：當使用者再次點選「台股搜尋」輸入框時，自動清空舊內容
+    components.html(
+        """
+        <script>
+          (function () {
+            const doc = window.parent.document;
+            function attachAutoClear() {
+              const sidebar = doc.querySelector('[data-testid="stSidebar"]');
+              if (!sidebar) {
+                setTimeout(attachAutoClear, 200);
+                return;
+              }
+              const inputs = sidebar.querySelectorAll('div[data-baseweb="select"] input, input[type="text"]');
+              inputs.forEach(function (inp) {
+                if (inp.dataset.autoClearAttached) return;
+                inp.dataset.autoClearAttached = "true";
+                inp.addEventListener("focus", function () {
+                  setTimeout(function () {
+                    const nativeSetter = Object.getOwnPropertyDescriptor(
+                      window.HTMLInputElement.prototype,
+                      "value"
+                    ).set;
+                    nativeSetter.call(inp, "");
+                    inp.dispatchEvent(new Event("input", { bubbles: true }));
+                  }, 10);
+                });
+                inp.addEventListener("click", function () {
+                  inp.select();
+                });
+              });
+            }
+            attachAutoClear();
+            setInterval(attachAutoClear, 800);
+          })();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
 
     years = st.slider("檢視年數", min_value=2, max_value=10, value=5)
     band_count = st.selectbox("分位數模式層數", [5, 6], index=0)
@@ -409,11 +471,6 @@ curr_price = float(latest["Close"])
 curr_eps = float(latest["eps_ttm"])
 curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
 median_pe = float(np.median(valid_pe))
-pe_percentile = (
-    float((valid_pe <= curr_pe).mean() * 100)
-    if np.isfinite(curr_pe)
-    else np.nan
-)
 
 # --------------------------- 指標卡片 ---------------------------
 
@@ -427,7 +484,6 @@ else:
     pe_label = "無法計算"
 
 # 使用 CSS Grid 固定 2x2 排版（手機與電腦皆為一行兩個、共兩行）
-# 並調整字體大小：標題（1.0rem）大於下方數據（0.9rem），整體更精簡
 metrics_html = f"""
 <style>
   .metric-grid {{
