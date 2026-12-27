@@ -1,4 +1,4 @@
-"""台股本益比河流圖：以 FinMind 日收盤價與單季 EPS 計算 TTM PE。"""
+"""台股本益比河流圖：以 FinMind 日收盤價與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原）。"""
 
 from datetime import date
 from html import escape as html_escape
@@ -74,8 +74,8 @@ def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     eps["date"] = pd.to_datetime(eps["date"], errors="coerce")
-    eps["eps"] = _to_numeric(eps["value"])
-    eps = eps.dropna(subset=["date", "eps"])
+    eps["eps_raw"] = _to_numeric(eps["value"])
+    eps = eps.dropna(subset=["date", "eps_raw"])
     if eps.empty:
         return pd.DataFrame()
 
@@ -87,10 +87,57 @@ def prepare_tw_eps(df_fin: pd.DataFrame) -> pd.DataFrame:
     eps["quarter_key"] = eps["period"].astype(str)
 
     return (
-        eps[["date", "available_date", "period", "quarter_key", "eps"]]
+        eps[["date", "available_date", "period", "quarter_key", "eps_raw"]]
         .sort_values("available_date")
         .reset_index(drop=True)
     )
+
+
+def apply_share_adjustment(
+    df_price: pd.DataFrame,
+    df_eps: pd.DataFrame,
+    df_events: pd.DataFrame,
+    enabled: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    依據配股、股票分割、減資等股本變動事件，計算追溯調整因子。
+    factor 代表「事件後股數 / 事件前股數」：
+      - 例如 1 拆 10（或每股配發 9 股）：factor = 10.0，事件前股價與 EPS 皆除以 10。
+      - 例如現金／彌補虧損減資 50%（每 1 股變 0.5 股）：factor = 0.5，事件前股價與 EPS 皆除以 0.5（即乘以 2）。
+    """
+    price_out = df_price.copy()
+    eps_out = df_eps.copy()
+    price_out["Close_raw"] = price_out["Close"]
+
+    if not enabled or df_events is None or df_events.empty:
+        eps_out["eps"] = eps_out["eps_raw"]
+        return price_out, eps_out
+
+    events = (
+        df_events.dropna(subset=["date", "factor"])
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    def _calc_cumulative_divisor(dates: pd.Series) -> np.ndarray:
+        """回傳每個日期對應的累積股數除數（越早的日期套用越多後續事件）。"""
+        d_arr = pd.to_datetime(dates).to_numpy()
+        divisors = np.ones(len(d_arr), dtype=float)
+        for ev in events.itertuples():
+            ev_dt = np.datetime64(pd.Timestamp(ev.date))
+            # 嚴格早於事件日的歷史股價與財報，才需要換算至事件後的股本基準
+            mask = d_arr < ev_dt
+            if np.isfinite(ev.factor) and ev.factor > 0:
+                divisors[mask] *= float(ev.factor)
+        return divisors
+
+    price_div = _calc_cumulative_divisor(price_out["date"])
+    price_out["Close"] = price_out["Close_raw"] / price_div
+
+    eps_div = _calc_cumulative_divisor(eps_out["date"])
+    eps_out["eps"] = eps_out["eps_raw"] / eps_div
+
+    return price_out, eps_out
 
 
 def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
@@ -231,6 +278,145 @@ def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
     return "", ""
 
 
+def fetch_share_adjustment_events(
+    api: DataLoader,
+    stock_id: str,
+    start_date: str,
+) -> pd.DataFrame:
+    """
+    安全抓取影響股數與股價基準的重大事件：
+      1. 股票股利／配股（taiwan_stock_dividend）
+      2. 股票分割／面額變更（taiwan_stock_split_price，視套件版本而定）
+      3. 減資恢復買賣（taiwan_stock_capital_reduction_reference_price，視套件版本而定）
+    若任一端點失敗或無權限，會自動略過不影響主流程。
+    """
+    records = []
+
+    # 1. 股票股利（配股：盈餘轉增資 + 法定盈餘公積／資本公積轉增資）
+    try:
+        df_div = api.taiwan_stock_dividend(
+            stock_id=stock_id,
+            start_date=start_date,
+        )
+        if df_div is not None and not df_div.empty:
+            for row in df_div.itertuples():
+                ex_date_str = getattr(row, "StockExDividendTradingDate", None)
+                if not ex_date_str or str(ex_date_str).strip() in ("", "None", "nan"):
+                    continue
+                ex_dt = pd.to_datetime(ex_date_str, errors="coerce")
+                if pd.isna(ex_dt):
+                    continue
+                s_earn = pd.to_numeric(
+                    getattr(row, "StockEarningsDistribution", 0), errors="coerce"
+                )
+                s_stat = pd.to_numeric(
+                    getattr(row, "StockStatutorySurplus", 0), errors="coerce"
+                )
+                stock_div = (0.0 if pd.isna(s_earn) else float(s_earn)) + (
+                    0.0 if pd.isna(s_stat) else float(s_stat)
+                )
+                if stock_div > 0:
+                    # 台股面額 10 元，配發 X 元股票股利等同每股配發 X/10 股
+                    factor = 1.0 + (stock_div / 10.0)
+                    records.append(
+                        {
+                            "date": ex_dt,
+                            "type": f"配股 {stock_div:.2f} 元",
+                            "factor": factor,
+                        }
+                    )
+    except Exception:
+        pass
+
+    # 2. 股票分割／面額變更（若 FinMind 套件支援此方法）
+    if hasattr(api, "taiwan_stock_split_price"):
+        try:
+            df_split = api.taiwan_stock_split_price(
+                stock_id=stock_id,
+                start_date=start_date,
+            )
+            if df_split is not None and not df_split.empty:
+                for row in df_split.itertuples():
+                    dt = pd.to_datetime(getattr(row, "date", None), errors="coerce")
+                    b_px = pd.to_numeric(
+                        getattr(row, "before_price", np.nan), errors="coerce"
+                    )
+                    a_px = pd.to_numeric(
+                        getattr(row, "after_price", np.nan), errors="coerce"
+                    )
+                    if (
+                        pd.notna(dt)
+                        and np.isfinite(b_px)
+                        and np.isfinite(a_px)
+                        and a_px > 0
+                    ):
+                        factor = float(b_px / a_px)
+                        if abs(factor - 1.0) > 0.01:
+                            records.append(
+                                {
+                                    "date": dt,
+                                    "type": f"股票分割/面額變更 ({factor:.2f}x)",
+                                    "factor": factor,
+                                }
+                            )
+        except Exception:
+            pass
+
+    # 3. 減資（若 FinMind 套件支援此方法）
+    if hasattr(api, "taiwan_stock_capital_reduction_reference_price"):
+        try:
+            df_red = api.taiwan_stock_capital_reduction_reference_price(
+                stock_id=stock_id,
+                start_date=start_date,
+            )
+            if df_red is not None and not df_red.empty:
+                for row in df_red.itertuples():
+                    dt = pd.to_datetime(getattr(row, "date", None), errors="coerce")
+                    b_px = pd.to_numeric(
+                        getattr(
+                            row,
+                            "ClosingPriceonTheLastTradingDay",
+                            getattr(row, "closing_price", np.nan),
+                        ),
+                        errors="coerce",
+                    )
+                    a_px = pd.to_numeric(
+                        getattr(
+                            row,
+                            "PostReductionReferencePrice",
+                            getattr(row, "reference_price", np.nan),
+                        ),
+                        errors="coerce",
+                    )
+                    if (
+                        pd.notna(dt)
+                        and np.isfinite(b_px)
+                        and np.isfinite(a_px)
+                        and a_px > 0
+                    ):
+                        factor = float(b_px / a_px)
+                        if abs(factor - 1.0) > 0.01:
+                            records.append(
+                                {
+                                    "date": dt,
+                                    "type": f"減資調整 ({factor:.2f}x)",
+                                    "factor": factor,
+                                }
+                            )
+        except Exception:
+            pass
+
+    if not records:
+        return pd.DataFrame(columns=["date", "type", "factor"])
+
+    return (
+        pd.DataFrame(records)
+        .sort_values("date")
+        .drop_duplicates(subset=["date", "type"], keep="last")
+        .reset_index(drop=True)
+    )
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tw_stock_raw(stock_id: str, years: int):
     """
@@ -279,18 +465,26 @@ def fetch_tw_stock_raw(stock_id: str, years: int):
     if df_eps.empty:
         raise ValueError(f"台股 {stock_id} 無可用 EPS 欄位資料。")
 
-    return df_price, df_eps
+    # 同步抓取股本變動事件（配股／分割／減資）
+    df_events = fetch_share_adjustment_events(api, stock_id, financial_start)
+
+    return df_price, df_eps, df_events
 
 
 def fetch_tw_stock(stock_id: str, years: int):
     """包裝快取函式，統一捕捉錯誤，確保錯誤不會被快取。"""
     try:
-        df_price, df_eps = fetch_tw_stock_raw(stock_id, years)
-        return df_price, df_eps, None
+        df_price, df_eps, df_events = fetch_tw_stock_raw(stock_id, years)
+        return df_price, df_eps, df_events, None
     except ValueError as exc:
-        return None, None, str(exc)
+        return None, None, pd.DataFrame(), str(exc)
     except Exception as exc:
-        return None, None, f"FinMind 資料抓取失敗：{type(exc).__name__}: {exc}"
+        return (
+            None,
+            None,
+            pd.DataFrame(),
+            f"FinMind 資料抓取失敗：{type(exc).__name__}: {exc}",
+        )
 
 
 # --------------------------- 側邊欄查詢 ---------------------------
@@ -404,16 +598,65 @@ if not symbol:
 
 display_title = f"{symbol} {stock_name}".strip()
 
-with st.spinner(f"正在抓取 {display_title} 的股價與財報資料..."):
-    df_price, df_eps, err = fetch_tw_stock(symbol, years)
+with st.spinner(f"正在抓取 {display_title} 的股價、財報與股本變動資料..."):
+    df_price_raw, df_eps_raw, df_events, err = fetch_tw_stock(symbol, years)
 
 if err:
     st.error(err)
     st.stop()
 
-if df_eps is None or df_eps.empty:
+if df_eps_raw is None or df_eps_raw.empty:
     st.error("沒有可用的 EPS 資料。")
     st.stop()
+
+# --------------------------- 圖表顯示控制列 ---------------------------
+
+ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4, ctrl_col5 = st.columns(
+    [1.0, 1.2, 1.3, 1.3, 1.9]
+)
+
+with ctrl_col1:
+    freq_label = st.radio(
+        "圖表顯示週期",
+        ["日", "周", "年"],
+        index=0,
+        horizontal=True,
+    )
+
+with ctrl_col2:
+    smooth_mode = st.radio(
+        "河流線條樣式",
+        ["平滑曲線", "階梯狀"],
+        index=0,
+        horizontal=True,
+        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
+    )
+
+with ctrl_col3:
+    adj_mode = st.radio(
+        "配股/分割還原",
+        ["開啟還原", "原始數據"],
+        index=0,
+        horizontal=True,
+        help="開啟後會依配股、分割、減資比例同步追溯還原歷史股價與 EPS。",
+    )
+
+with ctrl_col4:
+    multiple_mode = st.radio(
+        "河流倍數模式",
+        ["自訂倍數", "依歷史分位數"],
+        index=0,
+        horizontal=True,
+    )
+
+# 依選擇決定是否套用股本變動追溯還原
+enable_adj = adj_mode == "開啟還原"
+df_price, df_eps = apply_share_adjustment(
+    df_price_raw,
+    df_eps_raw,
+    df_events,
+    enabled=enable_adj,
+)
 
 # --------------------------- TTM 與 PE 計算 ---------------------------
 
@@ -461,6 +704,44 @@ curr_price = float(latest["Close"])
 curr_eps = float(latest["eps_ttm"])
 curr_pe = float(latest["pe"]) if pd.notna(latest["pe"]) else np.nan
 median_pe = float(np.median(valid_pe))
+
+default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
+
+with ctrl_col5:
+    if multiple_mode == "自訂倍數":
+        custom_input = st.text_input(
+            "自訂河流倍數（逗號分隔）",
+            value="10, 14, 18, 22, 26, 30",
+            help="輸入正數倍數，會自動由小到大排序繪製。",
+        )
+        try:
+            parsed_values = []
+            for item in custom_input.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                value = float(item)
+                if np.isfinite(value) and value > 0:
+                    parsed_values.append(value)
+            parsed = sorted(set(parsed_values))
+            if len(parsed) >= 2:
+                multiples = np.array(parsed, dtype=float)
+            else:
+                st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
+                multiples = np.array(default_multiples, dtype=float)
+        except ValueError:
+            st.error("格式錯誤，請輸入逗號分隔的正數（例如：10, 14, 18, 22, 26, 30）。")
+            multiples = np.array(default_multiples, dtype=float)
+    else:
+        percentiles = (
+            [10, 30, 50, 70, 90]
+            if band_count == 5
+            else [10, 26, 42, 58, 74, 90]
+        )
+        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
+        st.caption(
+            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
+        )
 
 # --------------------------- 指標卡片 ---------------------------
 
@@ -525,77 +806,16 @@ metrics_html = f"""
 
 st.markdown(metrics_html, unsafe_allow_html=True)
 
+adj_note = (
+    f"已偵測並還原 {len(df_events)} 筆配股／分割／減資事件。"
+    if enable_adj and not df_events.empty
+    else "檢視期間內未偵測到須還原的配股／分割／減資事件（或已關閉還原）。"
+)
 st.caption(
-    "期間中位數 PE 僅以正 PE 且低於 120 倍的交易日計算；"
-    "最新 PE 若高於 120 倍仍會如實顯示，但不納入河流倍數統計。"
+    f"期間中位數 PE 僅以正 PE 且低於 120 倍的交易日計算；{adj_note}"
 )
 
-# --------------------------- 圖表顯示控制列 ---------------------------
-
-ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.1, 1.3, 1.5, 2.1])
-
-with ctrl_col1:
-    freq_label = st.radio(
-        "圖表顯示週期",
-        ["日", "周", "年"],
-        index=0,
-        horizontal=True,
-    )
-
-with ctrl_col2:
-    smooth_mode = st.radio(
-        "河流線條樣式",
-        ["平滑曲線", "階梯狀"],
-        index=0,
-        horizontal=True,
-        help="平滑曲線為時間線性內插；階梯狀忠實呈現季報公布跳動。",
-    )
-
-with ctrl_col3:
-    multiple_mode = st.radio(
-        "河流倍數模式",
-        ["自訂倍數", "依歷史分位數"],
-        index=0,
-        horizontal=True,
-    )
-
-default_multiples = [10.0, 14.0, 18.0, 22.0, 26.0, 30.0]
-
-with ctrl_col4:
-    if multiple_mode == "自訂倍數":
-        custom_input = st.text_input(
-            "自訂河流倍數（逗號分隔）",
-            value="10, 14, 18, 22, 26, 30",
-            help="輸入正數倍數，會自動由小到大排序繪製。",
-        )
-        try:
-            parsed_values = []
-            for item in custom_input.split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                value = float(item)
-                if np.isfinite(value) and value > 0:
-                    parsed_values.append(value)
-            parsed = sorted(set(parsed_values))
-            if len(parsed) >= 2:
-                multiples = np.array(parsed, dtype=float)
-            else:
-                st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
-                multiples = np.array(default_multiples, dtype=float)
-        except ValueError:
-            st.error("格式錯誤，請輸入逗號分隔的正數（例如：10, 14, 18, 22, 26, 30）。")
-            multiples = np.array(default_multiples, dtype=float)
-    else:
-        percentiles = (
-            [10, 30, 50, 70, 90]
-            if band_count == 5
-            else [10, 26, 42, 58, 74, 90]
-        )
-        multiples = np.percentile(valid_pe.to_numpy(), percentiles)
-        st.caption(
-            f"目前分位數倍數：{', '.join(f'{m:.1f}x' for m in multiples)}"
-        )
+# --------------------------- 河流圖 ---------------------------
 
 plot_df = resample_plot_data(df, freq_label)
 
@@ -609,8 +829,6 @@ if is_smooth:
 else:
     plot_df = plot_df.copy()
     plot_df["eps_ttm_plot"] = plot_df["eps_ttm"]
-
-# --------------------------- 河流圖 ---------------------------
 
 fig = go.Figure()
 colors = [
@@ -880,21 +1098,48 @@ full_page_html = f"""<!DOCTYPE html>
 
 components.html(full_page_html, height=540, scrolling=False)
 
-# --------------------------- 財報明細與資料限制 ---------------------------
+# --------------------------- 財報明細與股本變動事件 ---------------------------
+
+if not df_events.empty:
+    with st.expander(f"🔄 偵測到的股本變動事件（共 {len(df_events)} 筆）"):
+        ev_df = df_events.copy()
+        ev_df["date"] = pd.to_datetime(ev_df["date"]).dt.strftime("%Y-%m-%d")
+        ev_df["factor"] = ev_df["factor"].map(lambda x: f"{x:.4f}x")
+        ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子"]
+        st.dataframe(
+            ev_df.sort_values("生效／除權日期", ascending=False),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
-    show_df = df_eps_ttm[
-        ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
-    ].copy()
-    show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
-    show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
-    show_df.columns = [
-        "季度",
-        "單季EPS",
-        "近四季EPS",
-        "財報期間截止日",
-        "保守估計可取得日",
-    ]
+    if enable_adj and not df_events.empty:
+        show_df = df_eps_ttm[
+            ["quarter_key", "eps", "eps_ttm", "eps_raw", "date", "available_date"]
+        ].copy()
+        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
+        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
+        show_df.columns = [
+            "季度",
+            "還原單季EPS",
+            "近四季EPS",
+            "原始單季EPS",
+            "財報期間截止日",
+            "保守估計可取得日",
+        ]
+    else:
+        show_df = df_eps_ttm[
+            ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
+        ].copy()
+        show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
+        show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
+        show_df.columns = [
+            "季度",
+            "單季EPS",
+            "近四季EPS",
+            "財報期間截止日",
+            "保守估計可取得日",
+        ]
     st.dataframe(
         show_df.sort_values("財報期間截止日", ascending=False),
         use_container_width=True,
@@ -904,7 +1149,7 @@ with st.expander("📋 查看歷史每季 EPS 與 TTM 明細"):
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
-        - 股價使用 FinMind 台股日資料的收盤價。
+        - 股價使用 FinMind 台股日資料的收盤價；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史股價與 EPS。
         - 週期切換：周線以每週五收盤價為基準，年線以每年底收盤價為基準。
         - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢（含輕微前視平滑）；若需嚴謹回測當時估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
@@ -913,6 +1158,6 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
         - 本益比只適用於正 EPS；虧損期間不繪製河流。
         - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
-        - 股票分割、減資、除權息及財報重編可能影響歷史價格與 EPS 的可比性，使用前仍應核對公司重大事件。
+        - 股本變動追溯還原會自動嘗試抓取配股、股票分割與減資資料；若 FinMind 免費權限或版本未提供特定事件資料，仍建議自行核對公司重大訊息。
         """
     )
