@@ -1,4 +1,4 @@
-"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖與虧損期間標示）。"""
+"""台股本益比河流圖：以 FinMind 日K線與單季 EPS 計算 TTM PE（支援分割／配股／減資追溯還原、紅漲綠跌K棒、成交量附圖、虧損期間標示與 EPS 月增/年增）。"""
 
 import json
 from datetime import date
@@ -141,9 +141,11 @@ def apply_share_adjustment(
 
 
 def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
-    """只對連續四季資料計算 TTM，缺季不跨季硬湊。"""
+    """只對連續四季資料計算 TTM，並同步計算單季 EPS 的月增（相較上一季）與年增（相較去年同季）。"""
     result = df_eps.copy()
     result["eps_ttm"] = np.nan
+    result["eps_qoq_pct"] = np.nan
+    result["eps_yoy_pct"] = np.nan
 
     if result.empty:
         return result
@@ -153,10 +155,38 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
     eps_values = pd.to_numeric(result["eps"], errors="coerce")
 
     rolling_sum = eps_values.rolling(window=4, min_periods=4).sum()
-    contiguous = period_ordinals.diff(3).eq(3)
-    result["eps_ttm"] = rolling_sum.where(contiguous)
+    contiguous_ttm = period_ordinals.diff(3).eq(3)
+    result["eps_ttm"] = rolling_sum.where(contiguous_ttm)
+
+    # 月增（季報對應上一連續季度）
+    prev_q_eps = eps_values.shift(1)
+    contiguous_qoq = period_ordinals.diff(1).eq(1)
+    qoq_raw = np.where(
+        contiguous_qoq & prev_q_eps.notna() & (prev_q_eps != 0) & eps_values.notna(),
+        ((eps_values - prev_q_eps) / prev_q_eps.abs()) * 100.0,
+        np.nan,
+    )
+    result["eps_qoq_pct"] = qoq_raw
+
+    # 年增（對應去年同季）
+    prev_y_eps = eps_values.shift(4)
+    contiguous_yoy = period_ordinals.diff(4).eq(4)
+    yoy_raw = np.where(
+        contiguous_yoy & prev_y_eps.notna() & (prev_y_eps != 0) & eps_values.notna(),
+        ((eps_values - prev_y_eps) / prev_y_eps.abs()) * 100.0,
+        np.nan,
+    )
+    result["eps_yoy_pct"] = yoy_raw
 
     return result
+
+
+def _format_pct(val) -> str:
+    """將成長率數值格式化為帶正負號的百分比字串。"""
+    if pd.isna(val) or not np.isfinite(val):
+        return "—"
+    sign = "+" if val > 0 else ""
+    return f"{sign}{val:.1f}%"
 
 
 def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
@@ -1380,8 +1410,19 @@ with st.expander("📋 財報(EPS=每股獲利)"):
     )
     if enable_adj and not df_events.empty:
         show_df = df_eps_ttm[
-            ["quarter_key", "eps", "eps_ttm", "eps_raw", "date", "available_date"]
+            [
+                "quarter_key",
+                "eps",
+                "eps_ttm",
+                "eps_raw",
+                "eps_qoq_pct",
+                "eps_yoy_pct",
+                "date",
+                "available_date",
+            ]
         ].copy()
+        show_df["eps_qoq_pct"] = show_df["eps_qoq_pct"].map(_format_pct)
+        show_df["eps_yoy_pct"] = show_df["eps_yoy_pct"].map(_format_pct)
         show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
         show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
         show_df.columns = [
@@ -1389,24 +1430,38 @@ with st.expander("📋 財報(EPS=每股獲利)"):
             "還原單季EPS",
             "近四季EPS",
             "原始單季EPS",
+            "月增",
+            "年增",
             "財報期間截止日",
             "保守估計可取得日",
         ]
-        default_cols = ["季度", "還原單季EPS", "近四季EPS", "原始單季EPS"]
+        default_cols = ["季度", "還原單季EPS", "近四季EPS", "原始單季EPS", "月增", "年增"]
     else:
         show_df = df_eps_ttm[
-            ["quarter_key", "eps", "eps_ttm", "date", "available_date"]
+            [
+                "quarter_key",
+                "eps",
+                "eps_ttm",
+                "eps_qoq_pct",
+                "eps_yoy_pct",
+                "date",
+                "available_date",
+            ]
         ].copy()
+        show_df["eps_qoq_pct"] = show_df["eps_qoq_pct"].map(_format_pct)
+        show_df["eps_yoy_pct"] = show_df["eps_yoy_pct"].map(_format_pct)
         show_df["date"] = show_df["date"].dt.strftime("%Y-%m-%d")
         show_df["available_date"] = show_df["available_date"].dt.strftime("%Y-%m-%d")
         show_df.columns = [
             "季度",
             "單季EPS",
             "近四季EPS",
+            "月增",
+            "年增",
             "財報期間截止日",
             "保守估計可取得日",
         ]
-        default_cols = ["季度", "單季EPS", "近四季EPS"]
+        default_cols = ["季度", "單季EPS", "近四季EPS", "月增", "年增"]
 
     st.dataframe(
         show_df.sort_values("財報期間截止日", ascending=False),
@@ -1423,6 +1478,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - 顏色定義：主圖 K 棒與下方成交量柱狀圖皆採台股習慣的「紅漲綠跌」。
         - 線條樣式：預設「平滑曲線」以時間線性內插呈現視覺趨勢，且圖表顯示倍率與線條基準一致；若需嚴謹回測當時估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM。
+        - 財報表內的「月增」為該季 EPS 相較前一連續季度之成長率；「年增」為相較去年同季之成長率（遇缺季或前期為 0 時顯示「—」）。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
         - 缺少季度或 EPS 非數值時，不會硬湊進 TTM；超過 150 天沒有新的有效 TTM 時，不沿用舊值。
         - 本益比只適用於正 EPS；虧損期間（TTM EPS ≤ 0）不繪製河流，並於主圖背景以淡灰底色區塊標示。
