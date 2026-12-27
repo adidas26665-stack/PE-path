@@ -1,4 +1,7 @@
+"""台股本益比河流圖：以 FinMind 日收盤價與單季 EPS 計算 TTM PE。"""
+
 from datetime import date
+from html import escape as html_escape
 from dateutil.relativedelta import relativedelta
 
 import numpy as np
@@ -99,16 +102,13 @@ def add_ttm_with_contiguous_quarters(df_eps: pd.DataFrame) -> pd.DataFrame:
         return result
 
     result = result.sort_values("period").reset_index(drop=True)
-    period_ordinals = result["period"].map(lambda p: p.ordinal).to_numpy()
-    eps_values = result["eps"].to_numpy(dtype=float)
+    period_ordinals = result["period"].map(lambda period: period.ordinal)
+    eps_values = pd.to_numeric(result["eps"], errors="coerce")
 
-    for i in range(3, len(result)):
-        # 確認這四筆資料真的是連續四季，且 EPS 都有效。
-        if (
-            period_ordinals[i] - period_ordinals[i - 3] == 3
-            and np.all(np.isfinite(eps_values[i - 3 : i + 1]))
-        ):
-            result.loc[i, "eps_ttm"] = float(np.sum(eps_values[i - 3 : i + 1]))
+    # rolling(4) 負責加總；季度 ordinal 差值確保四筆資料沒有缺季。
+    rolling_sum = eps_values.rolling(window=4, min_periods=4).sum()
+    contiguous = period_ordinals.diff(3).eq(3)
+    result["eps_ttm"] = rolling_sum.where(contiguous)
 
     return result
 
@@ -118,25 +118,20 @@ def resample_plot_data(df: pd.DataFrame, freq_label: str) -> pd.DataFrame:
     if freq_label == "日":
         return df.copy()
 
-    rule = "W-FRI" if freq_label == "周" else "YE"
-    try:
-        resampled = (
-            df.set_index("date")
-            .resample(rule)
-            .agg({"Close": "last", "eps_ttm": "last"})
-            .dropna(subset=["Close", "eps_ttm"])
-            .reset_index()
-        )
-    except ValueError:
-        # 相容舊版 pandas (< 2.2) 使用 "Y"
-        resampled = (
-            df.set_index("date")
-            .resample("Y")
-            .agg({"Close": "last", "eps_ttm": "last"})
-            .dropna(subset=["Close", "eps_ttm"])
-            .reset_index()
-        )
-    return resampled
+    # pandas 2.x 使用 YE；較舊版本使用 Y。
+    if freq_label == "周":
+        rule = "W-FRI"
+    else:
+        major_minor = tuple(int(part) for part in pd.__version__.split(".")[:2])
+        rule = "YE" if major_minor >= (2, 2) else "Y"
+
+    return (
+        df.set_index("date")
+        .resample(rule)
+        .agg({"Close": "last", "eps_ttm": "last"})
+        .dropna(subset=["Close", "eps_ttm"])
+        .reset_index()
+    )
 
 
 def apply_smooth_eps(
@@ -212,7 +207,7 @@ def fetch_tw_stock_list() -> pd.DataFrame:
 
 def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
     """備援解析：當台股清單無法載入或使用者直接輸入代號時解析代號與名稱。"""
-    kw = keyword.strip()
+    kw = str(keyword).strip()
     if not kw:
         return "", ""
 
@@ -577,20 +572,22 @@ with ctrl_col4:
             help="輸入正數倍數，會自動由小到大排序繪製。",
         )
         try:
-            parsed = sorted(
-                {
-                    float(x.strip())
-                    for x in custom_input.split(",")
-                    if x.strip() and float(x.strip()) > 0
-                }
-            )
+            parsed_values = []
+            for item in custom_input.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                value = float(item)
+                if np.isfinite(value) and value > 0:
+                    parsed_values.append(value)
+            parsed = sorted(set(parsed_values))
             if len(parsed) >= 2:
                 multiples = np.array(parsed, dtype=float)
             else:
                 st.warning("請至少輸入 2 個不同的正數倍數，已暫用預設值。")
                 multiples = np.array(default_multiples, dtype=float)
         except ValueError:
-            st.error("格式錯誤，請用逗號分隔數字（例如：10, 14, 18, 22, 26, 30）。")
+            st.error("格式錯誤，請輸入逗號分隔的正數（例如：10, 14, 18, 22, 26, 30）。")
             multiples = np.array(default_multiples, dtype=float)
     else:
         percentiles = (
@@ -663,10 +660,11 @@ fig.add_trace(
     )
 )
 
-# 1. 將圖表標題獨立移到外部、顯示「代號 中文名稱 河流圖（近 X 年）」
+# 1. 將圖表標題獨立移到外部；股票名稱來自 API，先做 HTML escaping。
+safe_display_title = html_escape(display_title)
 st.markdown(
     f"<div style='font-size: 1.15rem; font-weight: 600; margin: 0.4rem 0 0.2rem;'>"
-    f"{display_title} 河流圖（近 {years} 年）</div>",
+    f"{safe_display_title} 河流圖（近 {years} 年）</div>",
     unsafe_allow_html=True,
 )
 
