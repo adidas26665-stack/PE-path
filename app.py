@@ -1019,7 +1019,7 @@ __CHART__
       if (!best) return;
       vline.style.left = dot.style.left = bx + "px";
       dot.style.top = ya.l2p(best[1]) + "px";
-      tip.innerHTML = "<b>" + best[0] + "</b><br>收盤價：" + best[1].toFixed(2) + " 元<br>近4季ESP：" +
+      tip.innerHTML = "<b>" + best[0] + "</b><br>收盤價：" + best[1].toFixed(2) + " 元<br>近4季EPS：" +
         (best[2] === null ? "—" : best[2].toFixed(2) + " 元") + "<br>倍率：" +
         (best[3] === null ? "—" : best[3].toFixed(1) + "x");
       vline.style.display = dot.style.display = tip.style.display = "block";
