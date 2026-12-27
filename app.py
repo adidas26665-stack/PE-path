@@ -170,23 +170,44 @@ def apply_smooth_eps(
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_tw_stock_list() -> pd.DataFrame:
-    """取得台股清單（stock_id 與 stock_name），快取 24 小時供即時搜尋與顯示中文名稱。"""
+    """取得台股清單（僅保留一般個股，排除 ETF、債券、權證、特別股、指數等）。"""
     try:
         api = DataLoader()
         df_info = api.taiwan_stock_info()
         if df_info is not None and not df_info.empty:
-            cols = [c for c in ["stock_id", "stock_name"] if c in df_info.columns]
-            if len(cols) == 2:
-                return (
-                    df_info[cols]
-                    .astype(str)
-                    .drop_duplicates("stock_id", keep="first")
-                    .reset_index(drop=True)
+            df_info = df_info.copy()
+            df_info["stock_id"] = df_info["stock_id"].astype(str).str.strip()
+            df_info["stock_name"] = df_info["stock_name"].astype(str).str.strip()
+
+            # 1. 只保留純 4 碼數字的普通股（排除 00xxx ETF、債券、特別股 2881A、權證等）
+            mask = df_info["stock_id"].str.match(r"^\d{4}$")
+            mask &= ~df_info["stock_id"].str.startswith("00")
+
+            # 2. 若有產業別欄位，進一步排除 ETF、ETN、指數、受益證券、存託憑證
+            if "industry_category" in df_info.columns:
+                cat = df_info["industry_category"].astype(str)
+                mask &= ~cat.str.contains(
+                    "ETF|ETN|指數|受益證券|存託憑證|大盤",
+                    case=False,
+                    na=False,
                 )
+
+            # 3. 排除名稱中明顯屬於 ETF、債券、期貨、權證、特別股的標的
+            mask &= ~df_info["stock_name"].str.contains(
+                "ETF|ETN|債|期貨|反1|正2|特$|甲特|乙特",
+                case=False,
+                na=False,
+            )
+
+            return (
+                df_info.loc[mask, ["stock_id", "stock_name"]]
+                .drop_duplicates("stock_id", keep="first")
+                .sort_values("stock_id")
+                .reset_index(drop=True)
+            )
     except Exception:
         pass
     return pd.DataFrame(columns=["stock_id", "stock_name"])
-
 
 def resolve_stock_query(keyword: str, df_info: pd.DataFrame) -> tuple[str, str]:
     """備援解析：當台股清單無法載入或使用者直接輸入代號時解析代號與名稱。"""
@@ -588,7 +609,7 @@ fig.update_layout(
         xanchor="center",
         x=0.5,
     ),
-    margin=dict(l=34, r=4, t=18, b=80),
+    margin=dict(l=35, r=4, t=18, b=80),
     height=520,
 )
 # 鎖定 X/Y 軸縮放，並貼齊左側減少留白
