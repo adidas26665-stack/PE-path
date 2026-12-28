@@ -975,7 +975,7 @@ else:
     stock_options = []
 
 with st.sidebar:
-    st.header("⚙️ 查詢設定")
+    st.header("⚙️ 台股查詢")
 
     if stock_options:
         selected_stock = st.selectbox(
