@@ -13,7 +13,6 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-import streamlit.components.v1 as components
 from FinMind.data import DataLoader
 
 
@@ -30,15 +29,12 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-      [data-testid="stSidebar"] div:has(> iframe[height="0"]),
-      [data-testid="stSidebar"] iframe[height="0"] {
-        height: 0 !important;
-        min-height: 0 !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        border: 0 !important;
+      .st-key-select_helper {
+        position: absolute !important;
+        width: 1px !important;
+        height: 1px !important;
         overflow: hidden !important;
-        line-height: 0 !important;
+        opacity: 0;
       }
     </style>
     <h1 style='font-size: 1.6rem; margin-bottom: 0.2rem;'>📈 台股本益比河流圖</h1>
@@ -839,7 +835,7 @@ def fetch_share_adjustment_events(
     return df_ev, warnings
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=50, show_spinner=False)
 def _fetch_tw_stock_raw_full(stock_id: str, cache_day: str):
     """依股票代號一次快取 10 年股價與 12 年財報／股本變動，切換年數時可於記憶體直接切片。"""
     api = _make_api()
@@ -911,9 +907,14 @@ def _fetch_tw_stock_raw_full(stock_id: str, cache_day: str):
     return df_price, df_eps, df_events, event_warnings
 
 
+def _today_tw() -> date:
+    """以台灣時間為準（雲端主機多為 UTC，清晨會差一天）。"""
+    return pd.Timestamp.now(tz="Asia/Taipei").date()
+
+
 def fetch_tw_stock(stock_id: str, years: int):
     try:
-        today = date.today()
+        today = _today_tw()
         df_price_all, df_eps_all, df_events_all, event_warnings = (
             _fetch_tw_stock_raw_full(stock_id, today.isoformat())
         )
@@ -991,7 +992,8 @@ with st.sidebar:
             help="台股清單暫時無法載入，請直接輸入股票代號。",
         ).strip()
 
-    components.html(
+    with st.container(key="select_helper"):
+        st.iframe(
         """
         <script>
           (function () {
@@ -1057,15 +1059,14 @@ with st.sidebar:
           })();
         </script>
         """,
-        height=0,
-        width=0,
-    )
+            height=1,
+        )
 
     years = st.slider("檢視年數", min_value=1, max_value=10, value=2)
     run_btn = st.button(
         "產生河流圖",
         type="primary",
-        use_container_width=True,
+        width="stretch",
     )
 
 if run_btn:
@@ -1377,7 +1378,6 @@ elif not df_events_status.empty:
 else:
     adj_note = "檢視期間內未偵測到須還原的配股／分割／減資事件。"
 
-mode_note = "平滑基準" if is_smooth else "階梯基準"
 st.caption(
     f"灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
 )
@@ -1394,7 +1394,7 @@ fig = make_subplots(
     rows=2,
     cols=1,
     shared_xaxes=True,
-    vertical_spacing=0.10,  # 預留河流圖與成交量中間的空間給縮放按鍵
+    vertical_spacing=0.16,  # 預留河流圖與成交量中間的空間給縮放按鍵
     row_heights=[0.72, 0.28],
 )
 
@@ -1533,7 +1533,7 @@ try:
 except Exception:
     user_agent = ""
 is_mobile = any(k in user_agent for k in ("Mobi", "Android", "iPhone", "iPod"))
-chart_height = 480 if is_mobile else 600
+chart_height = 540 if is_mobile else 660
 
 fig.update_layout(
     title=None,
@@ -1550,7 +1550,7 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=38, r=6, t=10, b=72 if is_mobile else 60),
+    margin=dict(l=38, r=6, t=10, b=100 if is_mobile else 80),
 )
 
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
@@ -1627,6 +1627,24 @@ touch_data = json.dumps(
     allow_nan=False,
 )
 
+# EMA 一律以「日收盤價」計算（週／月圖取期末值），並用完整快取歷史暖機
+full_price, full_eps, full_events, _ = _fetch_tw_stock_raw_full(
+    symbol, _today_tw().isoformat()
+)
+full_adj = apply_share_adjustment(
+    full_price, full_eps, full_events, enabled=enable_adj
+)[0]
+ema_index = pd.Index(full_adj["date"].astype("datetime64[ns]")).get_indexer(
+    plot_df["date"].astype("datetime64[ns]")
+)
+ema_data = json.dumps(
+    {
+        "close": [_safe_num(c, 4) for c in full_adj["Close"]],
+        "idx": ema_index.tolist(),
+    },
+    allow_nan=False,
+)
+
 page_template = """<!DOCTYPE html>
 <html>
 <head>
@@ -1643,7 +1661,7 @@ page_template = """<!DOCTYPE html>
   }
   #zoom-bar {
     position:absolute; left:50%; transform:translateX(-50%);
-    z-index:30; display:flex; align-items:center; gap:6px;
+    z-index:30; display:flex; flex-direction:column; align-items:center; gap:2px;
     padding:2px 6px; border-radius:16px;
     background:rgba(255,255,255,0.88);
     border:1px solid rgba(120,120,120,0.28);
@@ -1660,6 +1678,21 @@ page_template = """<!DOCTYPE html>
   #zoom-bar button:hover:not(:disabled) { background:rgba(0,0,0,0.08); }
   #zoom-bar button:active:not(:disabled) { background:rgba(0,0,0,0.16); }
   #zoom-bar button:disabled { opacity:0.35; cursor:not-allowed; }
+  .bar-row { display:flex; gap:6px; }
+  #chart-wrap.can-pan .nsewdrag { cursor:grab !important; }
+  #ema-modal { display:none; position:absolute; inset:0; z-index:50;
+    align-items:center; justify-content:center; background:rgba(0,0,0,.35); }
+  #ema-box { width:240px; padding:14px 16px; border-radius:10px; background:#fff; color:#222;
+    font:14px/1.4 sans-serif; box-shadow:0 8px 24px rgba(0,0,0,.25); }
+  #ema-box label { display:flex; align-items:center; justify-content:space-between; margin-top:8px; }
+  #ema-box input { width:90px; padding:4px 8px; font-size:16px; border:1px solid #999;
+    border-radius:6px; background:#fff; color:#222; -webkit-user-select:text; user-select:text; }
+  #ema-box input:disabled { background:#ddd; color:#777; }
+  #ema-error { min-height:18px; margin-top:6px; color:#d33; font-size:12px; }
+  .ema-actions { display:flex; justify-content:flex-end; gap:8px; }
+  .ema-actions button { padding:6px 16px; border:1px solid #999; border-radius:6px;
+    background:transparent; color:inherit; cursor:pointer; }
+  body.dark-theme #ema-box { background:#24272e; color:#f0f2f6; }
   #touch-layer { display:none; position:absolute; z-index:20; touch-action:pan-y;
     -webkit-tap-highlight-color:transparent; }
   @media (pointer: coarse) { #touch-layer { display:block; } }
@@ -1704,9 +1737,26 @@ page_template = """<!DOCTYPE html>
   __CHART__
   <div id="load-error">圖表元件（Plotly）載入逾時，請確認網路連線後重新整理頁面。</div>
   <div id="zoom-bar" style="display:none;">
-    <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
-    <button id="btn-zoom-out" type="button" title="以最右側為基準縮小">－ 縮小</button>
-    <button id="btn-zoom-in" type="button" title="以最右側為基準放大">＋ 放大</button>
+    <div class="bar-row">
+      <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
+      <button id="btn-zoom-out" type="button" title="以目前右緣為基準縮小">－ 縮小</button>
+      <button id="btn-zoom-in" type="button" title="以目前右緣為基準放大">＋ 放大</button>
+    </div>
+    <div class="bar-row">
+      <button id="btn-ema" type="button">啟用EMA</button>
+      <button id="btn-ema-edit" type="button" disabled>編輯</button>
+    </div>
+  </div>
+  <div id="ema-modal">
+    <div id="ema-box" role="dialog" aria-label="EMA 天數設定">
+      <b>EMA 天數設定</b>
+      <div id="ema-fields"></div>
+      <div id="ema-error"></div>
+      <div class="ema-actions">
+        <button id="ema-cancel" type="button">取消</button>
+        <button id="ema-ok" type="button">確定</button>
+      </div>
+    </div>
   </div>
 </div>
 <script>
@@ -1755,26 +1805,107 @@ page_template = """<!DOCTYPE html>
     layer.innerHTML = '<div id="vline"></div><div id="dot"></div><div id="tip"></div>';
     gd.appendChild(layer);
     const [vline, dot, tip] = layer.children;
-    let timer = null, active = false, x0 = 0, y0 = 0, lastX = 0, xs = null;
+    let timer = null, active = false, panning = false, x0 = 0, y0 = 0, lastX = 0, xs = null;
 
     const total = DATA.length;
-    let startIdx = 0;
+    let startIdx = 0, endIdx = total - 1;
+    const wrap = document.getElementById("chart-wrap");
+    const visibleCount = function () { return endIdx - startIdx + 1; };
+    const isFull = function () { return visibleCount() >= total; };
+
+    // ---- EMA ----
+    const EMA_SRC = __EMA__;
+    const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
+    const EMA_COLORS = ["#ff5fa2", "#ff8c00", "#e6c200", "#16a34a", "#2563eb"];
+    let ema = { on: false, p: [5, 10, 20, 60, 240] };
+    // 存在外層頁面：切換週期／股票時保留，重新整理頁面即回到預設（未啟用）
+    try { if (window.parent.__peEma) ema = window.parent.__peEma; } catch (e) {}
+    let emaVals = [];
+
+    function calcEma(n) {
+      const k = 2 / (n + 1);
+      let v = null, count = 0;
+      const out = EMA_SRC.close.map(function (c) {
+        if (c !== null) { v = v === null ? c : c * k + v * (1 - k); count++; }
+        return count >= n ? v : null;
+      });
+      return EMA_SRC.idx.map(function (i) {
+        return i < 0 || out[i] === null ? null : Math.round(out[i] * 100) / 100;
+      });
+    }
+
+    const btnEma = document.getElementById("btn-ema");
+    const btnEdit = document.getElementById("btn-ema-edit");
+    const modal = document.getElementById("ema-modal");
+    const fields = document.getElementById("ema-fields");
+    const emaError = document.getElementById("ema-error");
+
+    function drawEma() {
+      try { window.parent.__peEma = ema; } catch (e) {}
+      btnEma.textContent = ema.on ? "關閉EMA" : "啟用EMA";
+      btnEdit.disabled = !ema.on;
+      emaVals = ema.on ? ema.p.map(calcEma) : [];
+      const old = [];
+      gd.data.forEach(function (t, i) { if (t.meta === "ema") old.push(i); });
+      const removed = old.length ? Plotly.deleteTraces(gd, old) : Promise.resolve();
+      removed.then(function () {
+        if (!ema.on) return;
+        return Plotly.addTraces(gd, emaVals.map(function (y, i) {
+          return {
+            type: "scatter", mode: "lines", meta: "ema",
+            x: DATA.map(function (r) { return r[0]; }), y: y,
+            name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
+            line: { color: EMA_COLORS[i], width: 1.5 },
+            hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
+          };
+        }));
+      }).then(applyZoomRange);
+    }
+
+    btnEma.addEventListener("click", function () { ema.on = !ema.on; drawEma(); });
+    btnEdit.addEventListener("click", function () {
+      fields.innerHTML = EMA_NAMES.map(function (name, i) {
+        return "<label>" + name + '<input type="number" inputmode="numeric" min="2" max="1000" value="' +
+          ema.p[i] + '"' + (i < 2 ? " disabled" : "") + "></label>";
+      }).join("");
+      emaError.textContent = "";
+      modal.style.display = "flex";
+    });
+    function closeModal() { modal.style.display = "none"; }
+    document.getElementById("ema-cancel").addEventListener("click", closeModal);
+    document.getElementById("ema-ok").addEventListener("click", function () {
+      const vals = Array.from(fields.querySelectorAll("input")).map(function (el) { return Number(el.value); });
+      if (!vals.every(function (n) { return Number.isInteger(n) && n >= 2 && n <= 1000; })) {
+        emaError.textContent = "請輸入 2～1000 的整數";
+        return;
+      }
+      ema.p = vals;
+      closeModal();
+      drawEma();
+    });
+    modal.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeModal();
+      if (e.key === "Enter" && e.target.tagName === "INPUT") document.getElementById("ema-ok").click();
+    });
 
     function updateZoomButtons() {
-      const visible = total - startIdx;
-      btnIn.disabled = total <= 10 || visible <= 10;
-      btnOut.disabled = startIdx === 0;
-      btnReset.disabled = startIdx === 0;
+      btnIn.disabled = total <= 10 || visibleCount() <= 10;
+      btnOut.disabled = isFull();
+      btnReset.disabled = isFull();
+      wrap.classList.toggle("can-pan", !isFull());
     }
 
     function applyZoomRange() {
       updateZoomButtons();
       if (total < 2) return;
       const startDate = DATA[startIdx][0];
-      const endDate = DATA[total - 1][0];
+      const endDate = DATA[endIdx][0];
 
       let minP = Infinity, maxP = -Infinity, maxV = 0;
-      for (let i = startIdx; i < total; i++) {
+      for (let i = startIdx; i <= endIdx; i++) {
+        emaVals.forEach(function (line) {
+          if (line[i] !== null) { minP = Math.min(minP, line[i]); maxP = Math.max(maxP, line[i]); }
+        });
         const row = DATA[i];
         if (row[7] !== null && row[7] < minP) minP = row[7];
         if (row[8] !== null && row[8] > maxP) maxP = row[8];
@@ -1782,7 +1913,7 @@ page_template = """<!DOCTYPE html>
       }
 
       const update = {};
-      if (startIdx === 0) {
+      if (isFull()) {
         ["xaxis", "xaxis2", "yaxis", "yaxis2"].forEach(function (axis) {
           update[axis + ".autorange"] = true;
         });
@@ -1803,31 +1934,52 @@ page_template = """<!DOCTYPE html>
       Plotly.relayout(gd, update);
     }
 
+    // 以目前畫面右緣為基準改變顯示根數
+    function setVisible(n) {
+      startIdx = Math.max(0, endIdx - n + 1);
+      endIdx = Math.min(total - 1, startIdx + n - 1);
+      applyZoomRange();
+    }
     btnIn.addEventListener("click", function () {
-      const visible = total - startIdx;
-      if (total <= 10 || visible <= 10) return;
-      let nextVisible = Math.round(visible * 0.65);
-      if (nextVisible >= visible) nextVisible = visible - 1;
-      nextVisible = Math.max(10, nextVisible);
-      startIdx = Math.max(0, total - nextVisible);
-      applyZoomRange();
+      const v = visibleCount();
+      setVisible(Math.max(10, Math.min(v - 1, Math.round(v * 0.65))));
     });
-
     btnOut.addEventListener("click", function () {
-      if (startIdx === 0) return;
-      const visible = total - startIdx;
-      let nextVisible = Math.round(visible / 0.65);
-      if (nextVisible <= visible) nextVisible = visible + 1;
-      nextVisible = Math.min(total, nextVisible);
-      startIdx = Math.max(0, total - nextVisible);
+      const v = visibleCount();
+      setVisible(Math.min(total, Math.max(v + 1, Math.round(v / 0.65))));
+    });
+    btnReset.addEventListener("click", function () {
+      startIdx = 0;
+      endIdx = total - 1;
       applyZoomRange();
     });
 
-    btnReset.addEventListener("click", function () {
-      if (startIdx === 0) return;
-      startIdx = 0;
-      applyZoomRange();
-    });
+    // ---- 左右拖曳（滑鼠與觸控共用）----
+    let panFrame = 0, panTarget = 0, dragX = null, dragStart = 0;
+    function panBy(dx) {
+      const n = visibleCount();
+      const shift = Math.round(dx / (gd._fullLayout.xaxis._length / n));
+      panTarget = Math.max(0, Math.min(total - n, dragStart - shift));
+      if (panFrame) return;
+      panFrame = requestAnimationFrame(function () {
+        panFrame = 0;
+        if (panTarget === startIdx) return;
+        startIdx = panTarget;
+        endIdx = startIdx + n - 1;
+        applyZoomRange();
+      });
+    }
+    gd.addEventListener("mousedown", function (e) {
+      if (e.button !== 0 || isFull() || !e.target.classList.contains("drag")) return;
+      dragX = e.clientX;
+      dragStart = startIdx;
+    }, true);
+    window.addEventListener("mousemove", function (e) {
+      if (dragX === null) return;
+      if (!(e.buttons & 1)) { dragX = null; return; }
+      panBy(e.clientX - dragX);
+    }, true);
+    window.addEventListener("mouseup", function () { dragX = null; }, true);
 
     function placeOverlays() {
       const xa = gd._fullLayout.xaxis;
@@ -1858,8 +2010,8 @@ page_template = """<!DOCTYPE html>
         const wantMobile = vw <= 640;
         if (wantMobile === lastMobileState) return;
         lastMobileState = wantMobile;
-        const h = wantMobile ? 480 : 600;
-        const b = wantMobile ? 72 : 60;
+        const h = wantMobile ? 540 : 660;
+        const b = wantMobile ? 100 : 80;
         const ly = wantMobile ? -0.09 : -0.08;
         const lfs = wantMobile ? 10 : 12;
         Plotly.relayout(gd, {
@@ -1883,6 +2035,7 @@ page_template = """<!DOCTYPE html>
     updateZoomButtons();
     placeOverlays();
     syncFrameHeight();
+    drawEma();
     gd.on("plotly_afterplot", function () { xs = null; syncTheme(); placeOverlays(); });
 
     function show() {
@@ -1891,7 +2044,7 @@ page_template = """<!DOCTYPE html>
       const px = lastX - layer.getBoundingClientRect().left;
       if (!xs) xs = DATA.map(function (row) { return xa.l2p(xa.d2l(row[0])); });
       if (!xs.length) return;
-      let lo = Math.min(startIdx, xs.length - 1), hi = xs.length - 1;
+      let lo = startIdx, hi = endIdx;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
         if (xs[mid] < px) lo = mid + 1; else hi = mid;
@@ -1927,7 +2080,11 @@ page_template = """<!DOCTYPE html>
         "收盤：" + closeStr + "<br>" +
         FREQ + "漲跌：" + chgHtml + "<br>" +
         "成交量：" + volStr + "<br>" +
-        "近4季EPS：" + epsStr + "｜倍率：" + peStr;
+        "近4季EPS：" + epsStr + "｜倍率：" + peStr +
+        emaVals.map(function (line, i) {
+          return '<br><span style="color:' + EMA_COLORS[i] + '">●</span> ' + EMA_NAMES[i] + "：" +
+            (line[lo] === null ? "—" : line[lo].toFixed(2));
+        }).join("");
 
       // 先顯示以取得正確 offsetWidth，再夾限左右邊界防止裁切
       vline.style.display = tip.style.display = "block";
@@ -1939,6 +2096,7 @@ page_template = """<!DOCTYPE html>
     function hide() {
       clearTimeout(timer);
       active = false;
+      panning = false;
       vline.style.display = dot.style.display = tip.style.display = "none";
     }
 
@@ -1947,17 +2105,25 @@ page_template = """<!DOCTYPE html>
       if (e.touches.length !== 1) return;
       x0 = lastX = e.touches[0].clientX;
       y0 = e.touches[0].clientY;
+      dragStart = startIdx;
       timer = setTimeout(function () { active = true; show(); }, LONG_PRESS_MS);
     }, { passive: true });
 
     layer.addEventListener("touchmove", function (e) {
       const t = e.touches[0];
       lastX = t.clientX;
+      const dx = t.clientX - x0, dy = t.clientY - y0;
       if (active) {
         if (e.cancelable) e.preventDefault();
         show();
-      } else if (Math.hypot(t.clientX - x0, t.clientY - y0) > TOLERANCE) {
+      } else if (panning || Math.hypot(dx, dy) > TOLERANCE) {
         clearTimeout(timer);
+        // 放大後的水平滑動 = 平移；垂直滑動仍捲動頁面
+        if (panning || (!isFull() && Math.abs(dx) > Math.abs(dy))) {
+          panning = true;
+          if (e.cancelable) e.preventDefault();
+          panBy(dx);
+        }
       }
     }, { passive: false });
 
@@ -1975,11 +2141,12 @@ full_page_html = (
     page_template
     .replace("__CHART__", chart_html)
     .replace("__DATA__", touch_data)
+    .replace("__EMA__", ema_data)
     .replace("__FREQ__", freq_label)
     .replace("__IS_MOBILE__", "true" if is_mobile else "false")
 )
 
-components.html(full_page_html, height=chart_height, scrolling=False)
+st.iframe(full_page_html, height=chart_height)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
@@ -1991,16 +2158,13 @@ if not df_events_status.empty:
         ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子", "套用狀態"]
         st.dataframe(
             ev_df.sort_values("生效／除權日期", ascending=False),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
 with st.expander("📋 財報(EPS=每股獲利)"):
     # 使用獨立容器 key，確保隱藏工具列按鈕的 CSS 只作用於此表，不影響上方股本變動表
-    try:
-        eps_container = st.container(key="eps_table_box")
-    except TypeError:
-        eps_container = st.container()
+    eps_container = st.container(key="eps_table_box")
 
     with eps_container:
         st.markdown(
@@ -2107,13 +2271,15 @@ with st.expander("📋 財報(EPS=每股獲利)"):
             show_df.sort_values("財報期間截止日", ascending=False),
             column_order=default_cols,
             column_config=col_config,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
+        - 放大後可按住圖表左右拖曳瀏覽；手機長按仍為查看當日數據。
+        - EMA 以日收盤價計算（週／月圖顯示該期間最後交易日的值），歷史不足設定天數時不畫線。
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
         - 配股還原因子預設按台股常見 10 元面額計算；若個股採彈性面額或曾變更面額，或財報比較期已由 FinMind 預先追溯重編，建議切換「原始數據」交叉核對以避免重複還原或比例誤差。
         - 現金減資的參考價同時含退還現金影響，程式不會自動套用至 EPS 與成交量，僅於股本變動事件表中列示提醒。
