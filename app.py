@@ -1903,7 +1903,7 @@ page_template = """<!DOCTYPE html>
             type: "scatter", mode: "lines", meta: "ema",
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
-            line: { color: colors[i], width: 2 },
+            line: { color: colors[i], width: 1.3 },
             hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
           };
         }));
