@@ -1418,6 +1418,14 @@ colors = [
     "rgba(230, 126, 34, 0.25)",
     "rgba(231, 76, 60, 0.28)",
 ]
+# 邊界虛線改與色帶同色系，避免 Plotly 預設藍／紫／青線條與 EMA 撞色
+band_line_colors = [
+    "rgba(46, 204, 113, 0.55)",
+    "rgba(52, 152, 219, 0.55)",
+    "rgba(241, 196, 15, 0.55)",
+    "rgba(230, 126, 34, 0.55)",
+    "rgba(231, 76, 60, 0.55)",
+]
 
 # 僅在 eps_display > 0 時繪製河流，虧損區間自動斷開不顯示
 positive_eps = plot_df["eps_display"] > 0
@@ -1435,6 +1443,11 @@ if len(multiples) >= 2 and positive_eps.any():
                     width=1,
                     dash="dot",
                     shape="linear",
+                    color=(
+                        band_line_colors[(i - 1) % len(band_line_colors)]
+                        if i > 0
+                        else band_line_colors[0]
+                    ),
                 ),
                 name=f"{multiple:g}x" if multiple_mode == "自訂倍數" else f"{multiple:.1f}x",
                 fill="tonexty" if i > 0 else None,
@@ -1816,7 +1829,39 @@ page_template = """<!DOCTYPE html>
     // ---- EMA ----
     const EMA_SRC = __EMA__;
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
-    const EMA_COLORS = ["#ff5fa2", "#ff8c00", "#e6c200", "#16a34a", "#2563eb"];
+    // 避開 K 棒（紅／綠）與河流色帶，並依淺／深色主題切換高對比顏色
+    const EMA_COLORS_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#111827"];
+    const EMA_COLORS_DARK  = ["#f472b6", "#c084fc", "#22d3ee", "#d4a373", "#f8fafc"];
+    let lastEmaDark = null;
+
+    function isDarkMode() {
+      if (document.body.classList.contains("dark-theme")) return true;
+      if (document.body.classList.contains("light-theme")) return false;
+      return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    }
+
+    function getEmaColors() {
+      return isDarkMode() ? EMA_COLORS_DARK : EMA_COLORS_LIGHT;
+    }
+
+    function updateEmaColors() {
+      const dark = isDarkMode();
+      if (lastEmaDark === dark) return;
+      lastEmaDark = dark;
+      const colors = getEmaColors();
+      const idxs = [];
+      const lineColors = [];
+      gd.data.forEach(function (t, i) {
+        if (t.meta === "ema") {
+          idxs.push(i);
+          lineColors.push(colors[idxs.length - 1] || colors[0]);
+        }
+      });
+      if (idxs.length) {
+        Plotly.restyle(gd, { "line.color": lineColors }, idxs);
+      }
+    }
+
     let ema = { on: false, p: [5, 10, 20, 60, 240] };
     // 存在外層頁面：切換週期／股票時保留，重新整理頁面即回到預設（未啟用）
     try { if (window.parent.__peEma) ema = window.parent.__peEma; } catch (e) {}
@@ -1842,6 +1887,9 @@ page_template = """<!DOCTYPE html>
 
     function drawEma() {
       try { window.parent.__peEma = ema; } catch (e) {}
+      syncTheme();
+      const colors = getEmaColors();
+      lastEmaDark = isDarkMode();
       btnEma.textContent = ema.on ? "關閉EMA" : "啟用EMA";
       btnEdit.disabled = !ema.on;
       emaVals = ema.on ? ema.p.map(calcEma) : [];
@@ -1855,7 +1903,7 @@ page_template = """<!DOCTYPE html>
             type: "scatter", mode: "lines", meta: "ema",
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
-            line: { color: EMA_COLORS[i], width: 1.5 },
+            line: { color: colors[i], width: 2 },
             hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
           };
         }));
@@ -2036,7 +2084,7 @@ page_template = """<!DOCTYPE html>
     placeOverlays();
     syncFrameHeight();
     drawEma();
-    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); placeOverlays(); });
+    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); updateEmaColors(); placeOverlays(); });
 
     function show() {
       if (!DATA.length) return;
@@ -2080,11 +2128,7 @@ page_template = """<!DOCTYPE html>
         "收盤：" + closeStr + "<br>" +
         FREQ + "漲跌：" + chgHtml + "<br>" +
         "成交量：" + volStr + "<br>" +
-        "近4季EPS：" + epsStr + "｜倍率：" + peStr +
-        emaVals.map(function (line, i) {
-          return '<br><span style="color:' + EMA_COLORS[i] + '">●</span> ' + EMA_NAMES[i] + "：" +
-            (line[lo] === null ? "—" : line[lo].toFixed(2));
-        }).join("");
+        "4季EPS：" + epsStr + "｜倍率：" + peStr;
 
       // 先顯示以取得正確 offsetWidth，再夾限左右邊界防止裁切
       vline.style.display = tip.style.display = "block";
