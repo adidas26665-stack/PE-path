@@ -1719,15 +1719,6 @@ page_template = """<!DOCTYPE html>
   .up { color:#e74c3c; font-weight:600; }
   .down { color:#27ae60; font-weight:600; }
 
-  @media (prefers-color-scheme: dark) {
-    #zoom-bar { background:rgba(36,39,46,0.90); border-color:rgba(255,255,255,0.22); }
-    #zoom-bar button { color:#f0f2f6; }
-    #zoom-bar button:hover:not(:disabled) { background:rgba(255,255,255,0.12); }
-    #zoom-bar button:active:not(:disabled) { background:rgba(255,255,255,0.22); }
-    #tip { background:rgba(36,39,46,0.95); border-color:#555; color:#f0f2f6; }
-    #vline { background:#aaa; }
-    #dot { background:#f0f2f6; border-color:#111; }
-  }
   body.light-theme #zoom-bar { background:rgba(255,255,255,0.88); border-color:rgba(120,120,120,0.28); }
   body.light-theme #zoom-bar button { color:#222; }
   body.light-theme #zoom-bar button:hover:not(:disabled) { background:rgba(0,0,0,0.08); }
@@ -1829,38 +1820,8 @@ page_template = """<!DOCTYPE html>
     // ---- EMA ----
     const EMA_SRC = __EMA__;
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
-    // 避開 K 棒（紅／綠）與河流色帶，並依淺／深色主題切換高對比顏色
-    const EMA_COLORS_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#111827"];
-    const EMA_COLORS_DARK  = ["#f472b6", "#c084fc", "#22d3ee", "#d4a373", "#f8fafc"];
-    let lastEmaDark = null;
-
-    function isDarkMode() {
-      if (document.body.classList.contains("dark-theme")) return true;
-      if (document.body.classList.contains("light-theme")) return false;
-      return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    }
-
-    function getEmaColors() {
-      return isDarkMode() ? EMA_COLORS_DARK : EMA_COLORS_LIGHT;
-    }
-
-    function updateEmaColors() {
-      const dark = isDarkMode();
-      if (lastEmaDark === dark) return;
-      lastEmaDark = dark;
-      const colors = getEmaColors();
-      const idxs = [];
-      const lineColors = [];
-      gd.data.forEach(function (t, i) {
-        if (t.meta === "ema") {
-          idxs.push(i);
-          lineColors.push(colors[idxs.length - 1] || colors[0]);
-        }
-      });
-      if (idxs.length) {
-        Plotly.restyle(gd, { "line.color": lineColors }, idxs);
-      }
-    }
+    // 圖表畫布固定為白底，直接使用避開 K 棒與河流色帶的高對比配色
+    const EMA_COLORS = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#111827"];
 
     let ema = { on: false, p: [5, 10, 20, 60, 240] };
     // 存在外層頁面：切換週期／股票時保留，重新整理頁面即回到預設（未啟用）
@@ -1887,9 +1848,6 @@ page_template = """<!DOCTYPE html>
 
     function drawEma() {
       try { window.parent.__peEma = ema; } catch (e) {}
-      syncTheme();
-      const colors = getEmaColors();
-      lastEmaDark = isDarkMode();
       btnEma.textContent = ema.on ? "關閉EMA" : "啟用EMA";
       btnEdit.disabled = !ema.on;
       emaVals = ema.on ? ema.p.map(calcEma) : [];
@@ -1903,7 +1861,7 @@ page_template = """<!DOCTYPE html>
             type: "scatter", mode: "lines", meta: "ema",
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
-            line: { color: colors[i], width: 1.3 },
+            line: { color: EMA_COLORS[i], width: 1.3 },
             hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
           };
         }));
@@ -2084,7 +2042,7 @@ page_template = """<!DOCTYPE html>
     placeOverlays();
     syncFrameHeight();
     drawEma();
-    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); updateEmaColors(); placeOverlays(); });
+    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); placeOverlays(); });
 
     function show() {
       if (!DATA.length) return;
