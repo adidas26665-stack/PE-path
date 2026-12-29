@@ -25,10 +25,31 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# 首次開啟預設深色；之後以使用者在右上角 ⋮ → Settings 的選擇為準
+st.html(
+    """
+    <script>
+    (function () {
+      try {
+        const flag = "peThemeInit-" + location.pathname;
+        if (localStorage.getItem(flag)) return;
+        localStorage.setItem(flag, "1");
+        localStorage.setItem("stActiveTheme-" + location.pathname + "-v2", '"Dark"');
+        location.reload();
+      } catch (e) {}
+    })();
+    </script>
+    """,
+    unsafe_allow_javascript=True,
+)
+
 # 縮小主標題字體大小，並壓平側邊欄 height=0 輔助腳本 iframe 的佔位空間
 st.markdown(
     """
     <style>
+      @media (max-width: 640px) {
+        [data-testid="stMainBlockContainer"] { padding-left: 0.6rem; padding-right: 0.6rem; }
+      }
       .st-key-select_helper {
         position: absolute !important;
         width: 1px !important;
@@ -1563,7 +1584,10 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=38, r=6, t=10, b=100 if is_mobile else 80),
+    margin=dict(l=4, r=34, t=10, b=100 if is_mobile else 80),
+    template="plotly_dark",
+    paper_bgcolor="#0e1117",
+    plot_bgcolor="#0e1117",
 )
 
 fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
@@ -1582,7 +1606,13 @@ if freq_label == "日":
             rbreaks.append(dict(values=weekday_holidays.strftime("%Y-%m-%d").tolist()))
         fig.update_xaxes(rangebreaks=rbreaks)
 
-fig.update_yaxes(fixedrange=True, automargin=False, ticklabelstandoff=4)
+fig.update_yaxes(
+    fixedrange=True,
+    automargin=False,
+    side="right",
+    ticklabelstandoff=2,
+    tickfont=dict(size=9 if is_mobile else 10),
+)
 fig.update_yaxes(title_text="", row=1, col=1)
 fig.update_yaxes(title_text="", row=2, col=1, nticks=3)
 
@@ -1664,7 +1694,7 @@ page_template = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
-  html, body { margin:0; padding:0; overflow:hidden; background:transparent; width:100%;
+  html, body { margin:0; padding:0; overflow:hidden; background:#0e1117; width:100%;
     -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
   #chart-wrap { position:relative; width:100%; }
   #pe-river-chart { position:relative; width:100% !important; }
@@ -1736,7 +1766,7 @@ page_template = """<!DOCTYPE html>
   body.dark-theme #dot { background:#f0f2f6; border-color:#111; }
 </style>
 </head>
-<body>
+<body class="dark-theme">
 <div id="chart-wrap">
   __CHART__
   <div id="load-error">圖表元件（Plotly）載入逾時，請確認網路連線後重新整理頁面。</div>
@@ -1772,17 +1802,28 @@ page_template = """<!DOCTYPE html>
   let initAttempts = 0;
   let lastMobileState = __IS_MOBILE__;
 
+  let lastBg = "", isDark = true;
+  // 讀取 Streamlit 實際背景色；有變化才回傳 true
   function syncTheme() {
     try {
-      const bg = window.parent.getComputedStyle(window.parent.document.body).backgroundColor;
-      const m = bg && bg.match(/\\d+/g);
-      if (m && m.length >= 3) {
-        const lum = 0.299 * Number(m[0]) + 0.587 * Number(m[1]) + 0.114 * Number(m[2]);
-        const isDark = lum < 128;
-        document.body.classList.toggle("dark-theme", isDark);
-        document.body.classList.toggle("light-theme", !isDark);
-      }
-    } catch (e) {}
+      const win = window.parent, doc = win.document;
+      let bg = "";
+      [doc.querySelector(".stApp"), doc.body].some(function (el) {
+        if (!el) return false;
+        const c = win.getComputedStyle(el).backgroundColor;
+        if (c === "transparent" || c === "rgba(0, 0, 0, 0)") return false;
+        bg = c;
+        return true;
+      });
+      const m = bg.match(/\\d+/g);
+      if (!m || m.length < 3 || bg === lastBg) return false;
+      lastBg = bg;
+      isDark = 0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2] < 128;
+      document.body.classList.toggle("dark-theme", isDark);
+      document.body.classList.toggle("light-theme", !isDark);
+      document.documentElement.style.background = document.body.style.background = bg;
+      return true;
+    } catch (e) { return false; }
   }
 
   function init() {
@@ -1802,8 +1843,6 @@ page_template = """<!DOCTYPE html>
       return setTimeout(init, 80);
     }
 
-    syncTheme();
-
     const layer = document.createElement("div");
     layer.id = "touch-layer";
     layer.innerHTML = '<div id="vline"></div><div id="dot"></div><div id="tip"></div>';
@@ -1820,8 +1859,10 @@ page_template = """<!DOCTYPE html>
     // ---- EMA ----
     const EMA_SRC = __EMA__;
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
-    // 圖表畫布固定為白底，直接使用避開 K 棒與河流色帶的高對比配色
-    const EMA_COLORS = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#111827"];
+    // 淺色／深色各一組，避開 K 棒紅綠與河流色帶
+    const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#111827"];
+    const EMA_DARK = ["#f472b6", "#a78bfa", "#22d3ee", "#d6a77a", "#ffffff"];
+    let EMA_COLORS = EMA_DARK;
 
     let ema = { on: false, p: [5, 10, 20, 60, 240] };
     // 存在外層頁面：切換週期／股票時保留，重新整理頁面即回到預設（未啟用）
@@ -1845,6 +1886,31 @@ page_template = """<!DOCTYPE html>
     const modal = document.getElementById("ema-modal");
     const fields = document.getElementById("ema-fields");
     const emaError = document.getElementById("ema-error");
+
+    function applyTheme() {
+      EMA_COLORS = isDark ? EMA_DARK : EMA_LIGHT;
+      const text = isDark ? "#fafafa" : "#31333f";
+      const grid = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.10)";
+      const box = isDark ? "#262730" : "#ffffff";
+      const bg = lastBg || (isDark ? "#0e1117" : "#ffffff");
+      const update = {
+        paper_bgcolor: bg, plot_bgcolor: bg, "font.color": text,
+        "legend.font.color": text, "legend.bgcolor": bg,
+        "hoverlabel.bgcolor": box, "hoverlabel.font.color": text,
+        "modebar.bgcolor": "rgba(0,0,0,0)", "modebar.color": grid, "modebar.activecolor": text
+      };
+      ["xaxis", "xaxis2", "yaxis", "yaxis2"].forEach(function (axis) {
+        update[axis + ".gridcolor"] = grid;
+        update[axis + ".zerolinecolor"] = grid;
+        update[axis + ".linecolor"] = grid;
+        update[axis + ".tickfont.color"] = text;
+      });
+      Plotly.relayout(gd, update);
+      let n = 0;
+      gd.data.forEach(function (t, i) {
+        if (t.meta === "ema") Plotly.restyle(gd, { "line.color": EMA_COLORS[n++] }, [i]);
+      });
+    }
 
     function drawEma() {
       try { window.parent.__peEma = ema; } catch (e) {}
@@ -2041,8 +2107,12 @@ page_template = """<!DOCTYPE html>
     updateZoomButtons();
     placeOverlays();
     syncFrameHeight();
+    syncTheme();
+    applyTheme();
     drawEma();
-    gd.on("plotly_afterplot", function () { xs = null; syncTheme(); placeOverlays(); });
+    // 使用者切換主題時即時同步
+    setInterval(function () { if (syncTheme()) applyTheme(); }, 500);
+    gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); });
 
     function show() {
       if (!DATA.length) return;
@@ -2160,9 +2230,25 @@ if not df_events_status.empty:
         ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子", "套用狀態"]
         st.dataframe(
             ev_df.sort_values("生效／除權日期", ascending=False),
+            height=35 * (len(ev_df) + 1) + 3,
             width="stretch",
             hide_index=True,
         )
+
+@st.fragment  # 切換顯示筆數時只重繪表格，不重置上方圖表
+def _render_eps_table(data: pd.DataFrame, columns: list[str], config: dict) -> None:
+    """表格高度完整展開（無內部上下捲動），避免手機滑動互相干擾。"""
+    if len(data) > 12 and not st.toggle(f"顯示全部 {len(data)} 季", key="eps_show_all"):
+        data = data.head(12)
+    st.dataframe(
+        data,
+        column_order=columns,
+        column_config=config,
+        height=35 * (len(data) + 1) + 3,
+        width="stretch",
+        hide_index=True,
+    )
+
 
 with st.expander("📋 財報(EPS=每股獲利)"):
     # 使用獨立容器 key，確保隱藏工具列按鈕的 CSS 只作用於此表，不影響上方股本變動表
@@ -2269,12 +2355,10 @@ with st.expander("📋 財報(EPS=每股獲利)"):
         if has_any_note:
             default_cols.append("損益備註")
 
-        st.dataframe(
+        _render_eps_table(
             show_df.sort_values("財報期間截止日", ascending=False),
-            column_order=default_cols,
-            column_config=col_config,
-            width="stretch",
-            hide_index=True,
+            default_cols,
+            col_config,
         )
 
 with st.expander("ℹ️ 計算方式與資料注意事項"):
