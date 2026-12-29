@@ -1530,6 +1530,8 @@ fig.add_trace(
         y=plot_df["Volume"],
         name="成交量(張)",
         marker_color=vol_colors,
+        # plotly_dark 範本預設替柱狀圖加 0.5px 近黑色外框；柱子很細時會整根被蓋掉
+        marker_line_width=0,
         hovertemplate="成交量：%{y:,.0f} 張<extra></extra>",
         showlegend=False,
     ),
@@ -1721,8 +1723,9 @@ page_template = """<!DOCTYPE html>
   #touch-layer { display:none; position:absolute; z-index:20; touch-action:pan-y;
     -webkit-tap-highlight-color:transparent; }
   @media (pointer: coarse) { #touch-layer { display:block; } }
-  #vline, #dot, #tip { display:none; position:absolute; pointer-events:none; }
+  #vline, #hline, #dot, #tip { display:none; position:absolute; pointer-events:none; }
   #vline { top:0; bottom:0; width:1px; background:#666; }
+  #hline { left:0; right:0; height:0; border-top:1px dashed #666; }
   #dot { width:8px; height:8px; margin:-4px 0 0 -4px; border-radius:50%;
     background:#111; border:1px solid #fff; }
   #tip { top:4px; padding:6px 10px; border-radius:6px; background:rgba(255,255,255,.95);
@@ -1737,6 +1740,7 @@ page_template = """<!DOCTYPE html>
   body.light-theme #zoom-bar button:active:not(:disabled) { background:rgba(0,0,0,0.16); }
   body.light-theme #tip { background:rgba(255,255,255,0.95); border-color:#bbb; color:#111; }
   body.light-theme #vline { background:#666; }
+  body.light-theme #hline { border-top-color:#666; }
   body.light-theme #dot { background:#111; border-color:#fff; }
 
   body.dark-theme #zoom-bar { background:rgba(36,39,46,0.90); border-color:rgba(255,255,255,0.22); }
@@ -1745,6 +1749,7 @@ page_template = """<!DOCTYPE html>
   body.dark-theme #zoom-bar button:active:not(:disabled) { background:rgba(255,255,255,0.22); }
   body.dark-theme #tip { background:rgba(36,39,46,0.95); border-color:#555; color:#f0f2f6; }
   body.dark-theme #vline { background:#aaa; }
+  body.dark-theme #hline { border-top-color:#aaa; }
   body.dark-theme #dot { background:#f0f2f6; border-color:#111; }
 </style>
 </head>
@@ -1827,9 +1832,9 @@ page_template = """<!DOCTYPE html>
 
     const layer = document.createElement("div");
     layer.id = "touch-layer";
-    layer.innerHTML = '<div id="vline"></div><div id="dot"></div><div id="tip"></div>';
+    layer.innerHTML = '<div id="vline"></div><div id="hline"></div><div id="dot"></div><div id="tip"></div>';
     gd.appendChild(layer);
-    const [vline, dot, tip] = layer.children;
+    const [vline, hline, dot, tip] = layer.children;
     let timer = null, active = false, panning = false, x0 = 0, y0 = 0, lastX = 0, xs = null;
 
     const total = DATA.length;
@@ -2114,9 +2119,10 @@ page_template = """<!DOCTYPE html>
       if (best[1] !== null && isFinite(best[1])) {
         dot.style.left = bx + "px";
         dot.style.top = ya.l2p(best[1]) + "px";
-        dot.style.display = "block";
+        hline.style.top = dot.style.top;
+        dot.style.display = hline.style.display = "block";
       } else {
-        dot.style.display = "none";
+        dot.style.display = hline.style.display = "none";
       }
 
       const closeStr = best[1] === null ? "—" : best[1].toFixed(2) + " 元";
@@ -2151,7 +2157,7 @@ page_template = """<!DOCTYPE html>
       clearTimeout(timer);
       active = false;
       panning = false;
-      vline.style.display = dot.style.display = tip.style.display = "none";
+      vline.style.display = hline.style.display = dot.style.display = tip.style.display = "none";
     }
 
     layer.addEventListener("touchstart", function (e) {
