@@ -25,24 +25,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 首次開啟預設深色；之後以使用者在右上角 ⋮ → Settings 的選擇為準
-st.html(
-    """
-    <script>
-    (function () {
-      try {
-        const flag = "peThemeInit-" + location.pathname;
-        if (localStorage.getItem(flag)) return;
-        localStorage.setItem(flag, "1");
-        localStorage.setItem("stActiveTheme-" + location.pathname + "-v2", '"Dark"');
-        location.reload();
-      } catch (e) {}
-    })();
-    </script>
-    """,
-    unsafe_allow_javascript=True,
-)
-
 # 縮小主標題字體大小，並壓平側邊欄 height=0 輔助腳本 iframe 的佔位空間
 st.markdown(
     """
