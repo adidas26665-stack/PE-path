@@ -1842,7 +1842,7 @@ page_template = """<!DOCTYPE html>
     const EMA_SRC = __EMA__;
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
     // 淺色／深色各一組，避開 K 棒紅綠與河流色帶
-    const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#1e3a8a"];
+    const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#4c6ef5"];
     const EMA_DARK = ["#f472b6", "#a78bfa", "#22d3ee", "#d6a77a", "#4c6ef5"];
     let EMA_COLORS = EMA_DARK;
 
