@@ -2210,12 +2210,21 @@ if not df_events_status.empty:
         ev_df["date"] = pd.to_datetime(ev_df["date"]).dt.strftime("%Y-%m-%d")
         ev_df["factor"] = ev_df["factor"].map(lambda x: f"{x:.4f}x")
         ev_df.columns = ["生效／除權日期", "事件類型", "股數調整因子", "套用狀態"]
-        st.dataframe(
-            ev_df.sort_values("生效／除權日期", ascending=False),
-            height=35 * (len(ev_df) + 1) + 3,
-            width="stretch",
-            hide_index=True,
-        )
+        with st.container(key="ev_table_box"):
+            st.markdown(
+                """
+                <style>
+                  .st-key-ev_table_box [data-testid="stElementToolbar"] { display: none !important; }
+                </style>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.dataframe(
+                ev_df.sort_values("生效／除權日期", ascending=False),
+                height=35 * (len(ev_df) + 1) + 3,
+                width="stretch",
+                hide_index=True,
+            )
 
 @st.fragment  # 切換顯示筆數時只重繪表格，不重置上方圖表
 def _render_eps_table(data: pd.DataFrame, columns: list[str], config: dict) -> None:
