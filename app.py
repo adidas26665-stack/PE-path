@@ -25,19 +25,18 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 縮小主標題字體大小，並壓平側邊欄 height=0 輔助腳本 iframe 的佔位空間
+# 縮小主標題字體大小；手機版讓圖表延伸到螢幕左右邊緣
 st.markdown(
     """
     <style>
       @media (max-width: 640px) {
         [data-testid="stMainBlockContainer"] { padding-left: 0.6rem; padding-right: 0.6rem; }
       }
-      .st-key-select_helper {
-        position: absolute !important;
-        width: 1px !important;
-        height: 1px !important;
-        overflow: hidden !important;
-        opacity: 0;
+      @media (max-width: 640px) {
+        .st-key-chart_box {
+          margin: 0 -0.6rem; max-width: none !important;
+          width: calc(100% + 1.2rem) !important; min-width: calc(100% + 1.2rem) !important;
+        }
       }
     </style>
     <h1 style='font-size: 1.6rem; margin-bottom: 0.2rem;'>📈 台股本益比河流圖</h1>
@@ -986,7 +985,7 @@ with st.sidebar:
             options=stock_options,
             index=default_idx,
             placeholder="輸入代號或中文關鍵字（如：南、2330）",
-            help="點選輸入框會自動全選舊內容，直接打字即可覆蓋並即時篩選。",
+            help="點選輸入框後直接打字即可取代舊內容並即時篩選。",
         )
     else:
         selected_stock = st.text_input(
@@ -994,76 +993,6 @@ with st.sidebar:
             value="2330",
             help="台股清單暫時無法載入，請直接輸入股票代號。",
         ).strip()
-
-    with st.container(key="select_helper"):
-        st.iframe(
-        """
-        <script>
-          (function () {
-            let doc;
-            try {
-              doc = window.parent.document;
-            } catch (e) {
-              return;
-            }
-            function selectAllText(inp) {
-              setTimeout(function () {
-                try {
-                  if (typeof inp.setSelectionRange === "function" && inp.value) {
-                    inp.setSelectionRange(0, inp.value.length);
-                  } else {
-                    inp.select();
-                  }
-                } catch (e) {
-                  try { inp.select(); } catch (_) {}
-                }
-              }, 20);
-            }
-            function attachToInputs(root) {
-              const inputs = root.querySelectorAll('div[data-baseweb="select"] input, input[type="text"]');
-              inputs.forEach(function (inp) {
-                if (inp.dataset.selectOnClickAttached) return;
-                inp.dataset.selectOnClickAttached = "true";
-                let focusedOnce = false;
-                inp.addEventListener("focus", function () {
-                  focusedOnce = true;
-                  selectAllText(inp);
-                });
-                inp.addEventListener("click", function () {
-                  if (!focusedOnce) {
-                    selectAllText(inp);
-                  }
-                  focusedOnce = false;
-                });
-                inp.addEventListener("blur", function () {
-                  focusedOnce = false;
-                });
-              });
-            }
-            function initObserver() {
-              const sidebar = doc.querySelector('[data-testid="stSidebar"]');
-              if (!sidebar) {
-                setTimeout(initObserver, 250);
-                return;
-              }
-              attachToInputs(sidebar);
-              if (window.__sidebarSelectObserver) {
-                window.__sidebarSelectObserver.disconnect();
-              }
-              window.__sidebarSelectObserver = new MutationObserver(function () {
-                attachToInputs(sidebar);
-              });
-              window.__sidebarSelectObserver.observe(sidebar, {
-                childList: true,
-                subtree: true
-              });
-            }
-            initObserver();
-          })();
-        </script>
-        """,
-            height=1,
-        )
 
     years = st.slider("檢視年數", min_value=1, max_value=10, value=2)
     run_btn = st.button(
@@ -1163,7 +1092,7 @@ with ctrl_col2:
         ["平滑曲線", "階梯狀"],
         index=0,
         horizontal=True,
-        help="平滑曲線為連續季度內之時間線性內插（不含未來財報）；階梯狀忠實呈現季報公布跳動。",
+        help="平滑曲線在相鄰兩季公布日之間做線性內插（歷史區段會參考下一季數值）；階梯狀忠實呈現季報公布跳動。",
     )
 
 with ctrl_col3:
@@ -1403,7 +1332,7 @@ fig = make_subplots(
     rows=2,
     cols=1,
     shared_xaxes=True,
-    vertical_spacing=0.16,  # 預留河流圖與成交量中間的空間給縮放按鍵
+    vertical_spacing=0.09,  # 中間保留給 EMA 按鍵
     row_heights=[0.72, 0.28],
 )
 
@@ -1558,7 +1487,7 @@ try:
 except Exception:
     user_agent = ""
 is_mobile = any(k in user_agent for k in ("Mobi", "Android", "iPhone", "iPod"))
-chart_height = 540 if is_mobile else 660
+chart_height = 700 if is_mobile else 860
 
 fig.update_layout(
     title=None,
@@ -1575,7 +1504,7 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=4, r=34, t=10, b=100 if is_mobile else 80),
+    margin=dict(l=0, r=28, t=10, b=100 if is_mobile else 80),
     template="plotly_dark",
     paper_bgcolor="#0e1117",
     plot_bgcolor="#0e1117",
@@ -1766,11 +1695,6 @@ page_template = """<!DOCTYPE html>
   <div id="load-error">圖表元件（Plotly）載入逾時，請確認網路連線後重新整理頁面。</div>
   <div id="zoom-bar" style="display:none;">
     <div class="bar-row">
-      <button id="btn-zoom-reset" type="button" title="還原原始範圍">↺ 還原</button>
-      <button id="btn-zoom-out" type="button" title="以目前右緣為基準縮小">－ 縮小</button>
-      <button id="btn-zoom-in" type="button" title="以目前右緣為基準放大">＋ 放大</button>
-    </div>
-    <div class="bar-row">
       <button id="btn-ema" type="button">啟用EMA</button>
       <button id="btn-ema-edit" type="button" disabled>編輯</button>
     </div>
@@ -1824,9 +1748,6 @@ page_template = """<!DOCTYPE html>
     const gd = document.getElementById("pe-river-chart");
     const zoomBar = document.getElementById("zoom-bar");
     const loadErr = document.getElementById("load-error");
-    const btnIn = document.getElementById("btn-zoom-in");
-    const btnOut = document.getElementById("btn-zoom-out");
-    const btnReset = document.getElementById("btn-zoom-reset");
 
     if (typeof Plotly === "undefined" || !gd || !gd._fullLayout || !gd._fullLayout.xaxis) {
       initAttempts++;
@@ -1954,15 +1875,12 @@ page_template = """<!DOCTYPE html>
       if (e.key === "Enter" && e.target.tagName === "INPUT") document.getElementById("ema-ok").click();
     });
 
-    function updateZoomButtons() {
-      btnIn.disabled = total <= 10 || visibleCount() <= 10;
-      btnOut.disabled = isFull();
-      btnReset.disabled = isFull();
+    function updatePanState() {
       wrap.classList.toggle("can-pan", !isFull());
     }
 
     function applyZoomRange() {
-      updateZoomButtons();
+      updatePanState();
       if (total < 2) return;
       const startDate = DATA[startIdx][0];
       const endDate = DATA[endIdx][0];
@@ -2000,41 +1918,40 @@ page_template = """<!DOCTYPE html>
       Plotly.relayout(gd, update);
     }
 
-    // 以目前畫面右緣為基準改變顯示根數
-    function setVisible(n) {
-      startIdx = Math.max(0, endIdx - n + 1);
-      endIdx = Math.min(total - 1, startIdx + n - 1);
-      applyZoomRange();
+    // ---- 平移與縮放（手勢、滑鼠共用；每個畫格最多重繪一次）----
+    let frame = 0, dragX = null, dragStart = 0;
+    function setWindow(start, n) {
+      n = Math.max(Math.min(10, total), Math.min(total, Math.round(n)));
+      start = Math.max(0, Math.min(total - n, Math.round(start)));
+      if (start === startIdx && start + n - 1 === endIdx) return;
+      startIdx = start;
+      endIdx = start + n - 1;
+      if (!frame) frame = requestAnimationFrame(function () { frame = 0; applyZoomRange(); });
     }
-    btnIn.addEventListener("click", function () {
-      const v = visibleCount();
-      setVisible(Math.max(10, Math.min(v - 1, Math.round(v * 0.65))));
-    });
-    btnOut.addEventListener("click", function () {
-      const v = visibleCount();
-      setVisible(Math.min(total, Math.max(v + 1, Math.round(v / 0.65))));
-    });
-    btnReset.addEventListener("click", function () {
-      startIdx = 0;
-      endIdx = total - 1;
-      applyZoomRange();
-    });
-
-    // ---- 左右拖曳（滑鼠與觸控共用）----
-    let panFrame = 0, panTarget = 0, dragX = null, dragStart = 0;
+    // anchor：要固定住的資料位置；f：它在畫面寬度中的比例 (0~1)
+    function zoomAt(n, anchor, f) {
+      n = Math.max(Math.min(10, total), Math.min(total, Math.round(n)));
+      setWindow(anchor - f * (n - 1), n);
+    }
+    function fracAt(clientX) {
+      const xa = gd._fullLayout.xaxis;
+      const px = clientX - gd.getBoundingClientRect().left - xa._offset;
+      return Math.max(0, Math.min(1, px / xa._length));
+    }
+    function resetZoom() { setWindow(0, total); }
     function panBy(dx) {
       const n = visibleCount();
-      const shift = Math.round(dx / (gd._fullLayout.xaxis._length / n));
-      panTarget = Math.max(0, Math.min(total - n, dragStart - shift));
-      if (panFrame) return;
-      panFrame = requestAnimationFrame(function () {
-        panFrame = 0;
-        if (panTarget === startIdx) return;
-        startIdx = panTarget;
-        endIdx = startIdx + n - 1;
-        applyZoomRange();
-      });
+      setWindow(dragStart - dx / (gd._fullLayout.xaxis._length / n), n);
     }
+    gd.addEventListener("wheel", function (e) {
+      if (!e.ctrlKey && !e.metaKey) return;   // 一般滾輪保留給頁面捲動
+      e.preventDefault();
+      const f = fracAt(e.clientX), n = visibleCount();
+      const step = Math.max(-25, Math.min(25, e.deltaY));
+      let next = Math.round(n * Math.exp(step * 0.01));
+      if (next === n && step) next = n + (step > 0 ? 1 : -1);
+      zoomAt(next, startIdx + f * (n - 1), f);
+    }, { passive: false });
     gd.addEventListener("mousedown", function (e) {
       if (e.button !== 0 || isFull() || !e.target.classList.contains("drag")) return;
       dragX = e.clientX;
@@ -2045,7 +1962,15 @@ page_template = """<!DOCTYPE html>
       if (!(e.buttons & 1)) { dragX = null; return; }
       panBy(e.clientX - dragX);
     }, true);
-    window.addEventListener("mouseup", function () { dragX = null; }, true);
+    let lastClick = 0;
+    window.addEventListener("mouseup", function (e) {
+      // 自行判斷雙擊：Plotly 的拖曳遮罩會讓原生 dblclick 事件收不到
+      if (dragX !== null && Math.abs(e.clientX - dragX) < 4) {
+        if (Date.now() - lastClick < 400) { resetZoom(); lastClick = 0; }
+        else lastClick = Date.now();
+      }
+      dragX = null;
+    }, true);
 
     function placeOverlays() {
       const xa = gd._fullLayout.xaxis;
@@ -2076,7 +2001,7 @@ page_template = """<!DOCTYPE html>
         const wantMobile = vw <= 640;
         if (wantMobile === lastMobileState) return;
         lastMobileState = wantMobile;
-        const h = wantMobile ? 540 : 660;
+        const h = wantMobile ? 700 : 860;
         const b = wantMobile ? 100 : 80;
         const ly = wantMobile ? -0.09 : -0.08;
         const lfs = wantMobile ? 10 : 12;
@@ -2145,7 +2070,7 @@ page_template = """<!DOCTYPE html>
       } catch (e) {}
     }
 
-    updateZoomButtons();
+    updatePanState();
     placeOverlays();
     syncFrameHeight();
     syncTheme();
@@ -2215,16 +2140,36 @@ page_template = """<!DOCTYPE html>
       vline.style.display = hline.style.display = dot.style.display = tip.style.display = "none";
     }
 
+    let pinch = null, lastTap = 0, tapX = 0, downAt = 0;
+    const spread = function (t) {
+      return Math.max(1, Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY));
+    };
+    const midX = function (t) { return (t[0].clientX + t[1].clientX) / 2; };
+
     layer.addEventListener("touchstart", function (e) {
       hide();
+      if (e.touches.length === 2) {
+        if (e.cancelable) e.preventDefault();
+        const n = visibleCount();
+        pinch = { d: spread(e.touches), n: n, anchor: startIdx + fracAt(midX(e.touches)) * (n - 1) };
+        return;
+      }
       if (e.touches.length !== 1) return;
       x0 = lastX = e.touches[0].clientX;
       y0 = e.touches[0].clientY;
       dragStart = startIdx;
+      downAt = Date.now();
       timer = setTimeout(function () { active = true; show(); }, LONG_PRESS_MS);
-    }, { passive: true });
+    }, { passive: false });
 
     layer.addEventListener("touchmove", function (e) {
+      if (pinch) {
+        if (e.cancelable) e.preventDefault();
+        if (e.touches.length >= 2) {
+          zoomAt(pinch.n * pinch.d / spread(e.touches), pinch.anchor, fracAt(midX(e.touches)));
+        }
+        return;
+      }
       const t = e.touches[0];
       lastX = t.clientX;
       const dx = t.clientX - x0, dy = t.clientY - y0;
@@ -2242,8 +2187,26 @@ page_template = """<!DOCTYPE html>
       }
     }, { passive: false });
 
-    layer.addEventListener("touchend", hide);
-    layer.addEventListener("touchcancel", hide);
+    layer.addEventListener("touchend", function (e) {
+      if (pinch) {
+        // 兩指都離開後才結束，避免剩下那指被當成滑動
+        if (e.touches.length === 0) pinch = null;
+        lastTap = 0;
+      } else if (!active && !panning && Date.now() - downAt < LONG_PRESS_MS &&
+                 Math.abs(e.changedTouches[0].clientX - x0) <= TOLERANCE &&
+                 Math.abs(e.changedTouches[0].clientY - y0) <= TOLERANCE) {
+        if (Date.now() - lastTap < 350 && Math.abs(x0 - tapX) < 40) {
+          resetZoom();
+          lastTap = 0;
+        } else {
+          lastTap = Date.now();
+          tapX = x0;
+        }
+      }
+      hide();
+    });
+    layer.addEventListener("touchcancel", function () { pinch = null; hide(); });
+    layer.addEventListener("gesturestart", function (e) { e.preventDefault(); });
     layer.addEventListener("contextmenu", function (e) { e.preventDefault(); });
   }
   init();
@@ -2262,7 +2225,12 @@ full_page_html = (
 )
 
 with top_section:
-    st.iframe(full_page_html, height=chart_height)
+    with st.container(key="chart_box"):
+        st.iframe(full_page_html, height=chart_height)
+    st.caption(
+        "手機：左右滑動平移・雙指縮放・點兩下還原・長按看數值　"
+        "電腦：拖曳平移・Ctrl（⌘）＋滾輪縮放・雙擊還原"
+    )
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
@@ -2421,7 +2389,7 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
         - 配股還原因子預設按台股常見 10 元面額計算；若個股採彈性面額或曾變更面額，或財報比較期已由 FinMind 預先追溯重編，建議切換「原始數據」交叉核對以避免重複還原或比例誤差。
         - 現金減資的參考價同時含退還現金影響，程式不會自動套用至 EPS 與成交量，僅於股本變動事件表中列示提醒。
-        - 線條樣式：預設「平滑曲線」依連續季度做時間線性內插（不含晚於最新股價日之財報，且不使用 spline 過衝），上方指標卡、分位數倍數、虧損灰底與圖表提示框皆與線條基準完全一致；若需嚴謹回測各公告時點估值，請切換至「階梯狀」。
+        - 線條樣式：預設「平滑曲線」依連續季度做時間線性內插（相鄰兩季公布日之間的值會參考下一季財報，不使用 spline 過衝），上方指標卡、分位數倍數、虧損灰底與圖表提示框皆與線條基準完全一致；若需嚴謹回測各公告時點估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM；財報明細表保留所有已抓取季度（含缺 TTM 的前 3 季）。
         - 財報表內的「季增」為單季 EPS 相較前一連續季度之成長率；「年增」為相較去年同季之成長率（缺季或基期 EPS ≤ 0 時保留空白，並於「損益備註」標示虧轉盈／盈轉虧／虧損擴大或縮小）。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
