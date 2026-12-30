@@ -1487,7 +1487,7 @@ try:
 except Exception:
     user_agent = ""
 is_mobile = any(k in user_agent for k in ("Mobi", "Android", "iPhone", "iPod"))
-chart_height = 700 if is_mobile else 860
+chart_height = 650
 
 fig.update_layout(
     title=None,
@@ -1504,7 +1504,7 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=0, r=28, t=10, b=100 if is_mobile else 80),
+    margin=dict(l=12, r=28, t=10, b=100 if is_mobile else 80),
     template="plotly_dark",
     paper_bgcolor="#0e1117",
     plot_bgcolor="#0e1117",
@@ -2001,7 +2001,7 @@ page_template = """<!DOCTYPE html>
         const wantMobile = vw <= 640;
         if (wantMobile === lastMobileState) return;
         lastMobileState = wantMobile;
-        const h = wantMobile ? 700 : 860;
+        const h = 650;
         const b = wantMobile ? 100 : 80;
         const ly = wantMobile ? -0.09 : -0.08;
         const lfs = wantMobile ? 10 : 12;
