@@ -1504,13 +1504,19 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=10, r=28, t=10, b=100 if is_mobile else 80),
+    margin=dict(l=12, r=28, t=10, b=100 if is_mobile else 80),
     template="plotly_dark",
     paper_bgcolor="#0e1117",
     plot_bgcolor="#0e1117",
 )
 
-fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
+# automargin=False：避免日期標籤靠近邊緣時 Plotly 自動加寬左邊界，造成縮放時圖表左右跳動
+fig.update_xaxes(
+    rangeslider_visible=False,
+    fixedrange=True,
+    automargin=False,
+    ticklabeloverflow="hide past domain",
+)
 if freq_label == "日":
     days = pd.DatetimeIndex(plot_df["date"]).normalize()
     all_cal = pd.date_range(days.min(), days.max())
