@@ -1504,7 +1504,7 @@ fig.update_layout(
         tracegroupgap=2,
         itemwidth=30,
     ),
-    margin=dict(l=12, r=28, t=10, b=100 if is_mobile else 80),
+    margin=dict(l=10, r=28, t=10, b=100 if is_mobile else 80),
     template="plotly_dark",
     paper_bgcolor="#0e1117",
     plot_bgcolor="#0e1117",
