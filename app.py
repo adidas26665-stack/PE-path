@@ -1138,9 +1138,14 @@ if df_eps_raw is None or df_eps_raw.empty:
     st.error("沒有可用的 EPS 資料。")
     st.stop()
 
-# --------------------------- 圖表顯示控制列 ---------------------------
+# --------------------------- 畫面區塊順序（上：指標與河流圖 / 下：控制列） ---------------------------
 
-ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4, ctrl_col5 = st.columns(
+top_section = st.container()
+ctrl_section = st.container()
+
+# --------------------------- 圖表顯示控制列（顯示於河流圖下方） ---------------------------
+
+ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4, ctrl_col5 = ctrl_section.columns(
     [1.0, 1.2, 1.3, 1.3, 1.9]
 )
 
@@ -1302,8 +1307,9 @@ with ctrl_col5:
             multiples = np.array([], dtype=float)
             st.caption("目前期間皆為虧損或無正本益比，僅顯示 K 棒與成交量。")
 
-if not has_valid_pe:
-    st.info("ℹ️ 檢視期間內無有效的正本益比資料（可能為 EPS 虧損或 PE 高於 120 倍），下方仍顯示 K 線、成交量與灰底虧損區間。")
+with top_section:
+    if not has_valid_pe:
+        st.info("ℹ️ 檢視期間內無有效的正本益比資料（可能為 EPS 虧損或 PE 高於 120 倍），下方仍顯示 K 線、成交量與灰底虧損區間。")
 
 # --------------------------- 指標卡片 ---------------------------
 
@@ -1370,8 +1376,6 @@ metrics_html = f"""
 </div>
 """
 
-st.markdown(metrics_html, unsafe_allow_html=True)
-
 if not enable_adj:
     adj_note = "目前已關閉配股／分割還原（顯示原始數據）。"
 elif applied_ev_count > 0:
@@ -1381,9 +1385,11 @@ elif not df_events_status.empty:
 else:
     adj_note = "檢視期間內未偵測到須還原的配股／分割／減資事件。"
 
-st.caption(
-    f"灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
-)
+with top_section:
+    st.markdown(metrics_html, unsafe_allow_html=True)
+    st.caption(
+        f"灰底區域代表近四季 EPS ≤ 0（虧損不畫河流）；{adj_note}"
+    )
 
 # --------------------------- 河流圖（K棒 + 成交量附圖） ---------------------------
 
@@ -1540,11 +1546,12 @@ fig.add_trace(
 )
 
 safe_display_title = html_escape(display_title)
-st.markdown(
-    f"<div style='font-size: 1.15rem; font-weight: 600; margin: 0.4rem 0 0.2rem;'>"
-    f"{safe_display_title} 河流圖（近 {years} 年・{freq_label}K線）</div>",
-    unsafe_allow_html=True,
-)
+with top_section:
+    st.markdown(
+        f"<div style='font-size: 1.15rem; font-weight: 600; margin: 0.4rem 0 0.2rem;'>"
+        f"{safe_display_title} 河流圖（近 {years} 年・{freq_label}K線）</div>",
+        unsafe_allow_html=True,
+    )
 
 try:
     user_agent = st.context.headers.get("User-Agent", "")
@@ -2091,15 +2098,63 @@ page_template = """<!DOCTYPE html>
       resizeTimer = setTimeout(syncFrameHeight, 150);
     });
 
+    // 主圖右側 Y 軸價格刻度以 3 位數寬度為基準；4 位數以上自動縮小字體以符合 3 位數寬度
+    function fitPriceYAxisTicks() {
+      try {
+        const yLayer = gd.querySelector(".yaxislayer-above");
+        if (!yLayer) return;
+        const ya = gd._fullLayout.yaxis;
+        if (!ya) return;
+        const baseSize = lastMobileState ? 9 : 10;
+        const ticks = yLayer.querySelectorAll(".ytick text");
+        if (!ticks.length) return;
+
+        const priceTop = ya._offset - 12;
+        const priceBottom = ya._offset + ya._length + 12;
+        const gdRect = gd.getBoundingClientRect();
+
+        // 以 3 位數 "888" 在基準字體下的實際渲染寬度作為基準
+        const svgNS = "http://www.w3.org/2000/svg";
+        const refText = document.createElementNS(svgNS, "text");
+        const sampleStyle = window.getComputedStyle(ticks[0]);
+        refText.setAttribute("font-family", sampleStyle.fontFamily);
+        refText.setAttribute("font-size", baseSize + "px");
+        refText.setAttribute("visibility", "hidden");
+        refText.textContent = "888";
+        yLayer.appendChild(refText);
+        const refWidth = refText.getBBox().width;
+        yLayer.removeChild(refText);
+        if (!refWidth || !isFinite(refWidth)) return;
+
+        ticks.forEach(function (t) {
+          const rect = t.getBoundingClientRect();
+          const midY = rect.top - gdRect.top + rect.height / 2;
+          if (midY < priceTop || midY > priceBottom) return;
+
+          t.style.fontSize = baseSize + "px";
+          const txt = (t.textContent || "").trim();
+          const digits = txt.replace(/[^0-9]/g, "");
+          if (digits.length >= 4 || txt.length >= 4) {
+            const actualW = t.getBBox().width;
+            if (actualW > refWidth && actualW > 0) {
+              const scaled = Math.max(5.5, baseSize * (refWidth / actualW));
+              t.style.fontSize = scaled.toFixed(2) + "px";
+            }
+          }
+        });
+      } catch (e) {}
+    }
+
     updateZoomButtons();
     placeOverlays();
     syncFrameHeight();
     syncTheme();
     applyTheme();
     drawEma();
+    fitPriceYAxisTicks();
     // 使用者切換主題時即時同步
     setInterval(function () { if (syncTheme()) applyTheme(); }, 500);
-    gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); });
+    gd.on("plotly_afterplot", function () { xs = null; placeOverlays(); fitPriceYAxisTicks(); });
 
     function show() {
       if (!DATA.length) return;
@@ -2206,7 +2261,8 @@ full_page_html = (
     .replace("__IS_MOBILE__", "true" if is_mobile else "false")
 )
 
-st.iframe(full_page_html, height=chart_height)
+with top_section:
+    st.iframe(full_page_html, height=chart_height)
 
 # --------------------------- 財報明細與股本變動事件 ---------------------------
 
@@ -2361,7 +2417,6 @@ with st.expander("📋 財報(EPS=每股獲利)"):
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
-        - 放大後可按住圖表左右拖曳瀏覽；手機長按仍為查看當日數據。
         - EMA 以日收盤價計算（週／月圖顯示該期間最後交易日的值），歷史不足設定天數時不畫線。
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
         - 配股還原因子預設按台股常見 10 元面額計算；若個股採彈性面額或曾變更面額，或財報比較期已由 FinMind 預先追溯重編，建議切換「原始數據」交叉核對以避免重複還原或比例誤差。
