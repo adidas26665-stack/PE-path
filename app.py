@@ -1543,20 +1543,10 @@ fig.update_yaxes(title_text="", row=1, col=1)
 fig.update_yaxes(title_text="", row=2, col=1, nticks=3)
 
 chart_config = {
-    "displayModeBar": "hover",
-    "displaylogo": False,
+    "displayModeBar": False,  # 隱藏右上角拍照等工具列
     "scrollZoom": False,
     "doubleClick": False,
     "responsive": True,
-    "modeBarButtonsToRemove": [
-        "zoom2d",
-        "pan2d",
-        "zoomIn2d",
-        "zoomOut2d",
-        "lasso2d",
-        "select2d",
-        "autoScale2d",
-    ],
 }
 
 chart_html = fig.to_html(
