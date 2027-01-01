@@ -1332,8 +1332,8 @@ fig = make_subplots(
     rows=2,
     cols=1,
     shared_xaxes=True,
-    vertical_spacing=0.09,  # 中間保留給 EMA 按鍵
-    row_heights=[0.72, 0.28],
+    vertical_spacing=0.10,  # 中間保留給 EMA 按鍵（維持與原版相近的絕對間距）
+    row_heights=[0.78, 0.22],
 )
 
 # 標示虧損期間（顯示用 TTM EPS <= 0）：以淡灰底色區塊呈現，與河流斷開位置完全同步
@@ -1487,7 +1487,7 @@ try:
 except Exception:
     user_agent = ""
 is_mobile = any(k in user_agent for k in ("Mobi", "Android", "iPhone", "iPod"))
-chart_height = 650
+chart_height = 610
 
 fig.update_layout(
     title=None,
@@ -1997,7 +1997,7 @@ page_template = """<!DOCTYPE html>
         const wantMobile = vw <= 640;
         if (wantMobile === lastMobileState) return;
         lastMobileState = wantMobile;
-        const h = 650;
+        const h = 610;
         const b = wantMobile ? 100 : 80;
         const ly = wantMobile ? -0.09 : -0.08;
         const lfs = wantMobile ? 10 : 12;
@@ -2381,11 +2381,10 @@ with st.expander("📋 財報(EPS=每股獲利)"):
 with st.expander("ℹ️ 計算方式與資料注意事項"):
     st.markdown(
         """
-        - EMA 以日收盤價計算（週／月圖顯示該期間最後交易日的值），歷史不足設定天數時不畫線。
         - 股價使用 FinMind 台股日資料的開盤、最高、最低、收盤價與成交量（換算為張）；開啟「配股/分割還原」後，會依事件比例同步追溯調整歷史價格、成交量與 EPS。
         - 配股還原因子預設按台股常見 10 元面額計算；若個股採彈性面額或曾變更面額，或財報比較期已由 FinMind 預先追溯重編，建議切換「原始數據」交叉核對以避免重複還原或比例誤差。
         - 現金減資的參考價同時含退還現金影響，程式不會自動套用至 EPS 與成交量，僅於股本變動事件表中列示提醒。
-        - 線條樣式：預設「平滑曲線」依連續季度做時間線性內插（相鄰兩季公布日之間的值會參考下一季財報，不使用 spline 過衝），上方指標卡、分位數倍數、虧損灰底與圖表提示框皆與線條基準完全一致；若需嚴謹回測各公告時點估值，請切換至「階梯狀」。
+        - 線條樣式：預設「平滑曲線」依連續季度做時間線性內插（相鄰兩季公布日之間的值會參考下一季財報，不使用 spline 過衝），若需嚴謹回測各公告時點估值，請切換至「階梯狀」。
         - EPS 使用 FinMind 財務報表中的單季 EPS 欄位，並加總連續四季計算 TTM；財報明細表保留所有已抓取季度（含缺 TTM 的前 3 季）。
         - 財報表內的「季增」為單季 EPS 相較前一連續季度之成長率；「年增」為相較去年同季之成長率（缺季或基期 EPS ≤ 0 時保留空白，並於「損益備註」標示虧轉盈／盈轉虧／虧損擴大或縮小）。
         - 歷史股價以保守估計的財報可取得日期套用 TTM，避免直接使用財報期間截止日造成前視偏誤。
