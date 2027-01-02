@@ -46,8 +46,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    "1. PE（本益比）＝股價／每股盈餘\n"
-    "2. PB（股淨比）＝股價／每股淨值"
+    "<div style='font-size: 0.85rem; line-height: 1.6; opacity: 0.75; margin-bottom: 0.4rem;'>"
+    "1. PE（本益比）＝股價／每股盈餘(多數一般股票)<br>"
+    "2. PB（股淨比）＝股價／每股淨值(金融、景氣循環股)"
+    "</div>",
+    unsafe_allow_html=True,
 )
 
 
