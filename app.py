@@ -750,7 +750,7 @@ def fetch_share_adjustment_events(
     elif not split_df.empty:
         for row in split_df.itertuples(index=False):
             factor = float(row.factor)
-            if np.isfinite(factor) and abs(factor - 1.0) > 0.01:
+            if np.isfinite(factor) and abs(factor - 1.1) > 0.01:
                 records.append(
                     {
                         "date": row.date,
@@ -1773,8 +1773,8 @@ page_template = """<!DOCTYPE html>
     const EMA_SRC = __EMA__;
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
     // 淺色／深色各一組，避開 K 棒紅綠與河流色帶
-    const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#4c6ef5"];
-    const EMA_DARK = ["#38bdf8", "#a78bfa", "#fbbf24", "#2dd4bf", "#4c6ef5"];
+    const EMA_LIGHT = ["#db2777", "#881337", "#0e7490", "#7c4a2d", "#4c6ef5"];
+    const EMA_DARK = ["#38bdf8", "#9f1239", "#fbbf24", "#a3e635", "#4c6ef5"];
     let EMA_COLORS = EMA_DARK;
 
     let riverOn = true;
@@ -1861,7 +1861,7 @@ page_template = """<!DOCTYPE html>
             xaxis: "x", yaxis: "y",
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
-            line: { color: EMA_COLORS[i], width: 1.3 },
+            line: { color: EMA_COLORS[i], width: 1.0 },
             hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
           };
         }));
