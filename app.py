@@ -750,7 +750,7 @@ def fetch_share_adjustment_events(
     elif not split_df.empty:
         for row in split_df.itertuples(index=False):
             factor = float(row.factor)
-            if np.isfinite(factor) and abs(factor - 1.1) > 0.01:
+            if np.isfinite(factor) and abs(factor - 1.15) > 0.01:
                 records.append(
                     {
                         "date": row.date,
