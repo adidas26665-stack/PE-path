@@ -1392,6 +1392,7 @@ if len(multiples) >= 2 and positive_eps.any():
                 fillcolor=colors[(i - 1) % len(colors)] if i > 0 else None,
                 connectgaps=False,
                 hoverinfo="skip",
+                meta="river",
             ),
             row=1,
             col=1,
@@ -1691,6 +1692,7 @@ page_template = """<!DOCTYPE html>
   <div id="load-error">圖表元件（Plotly）載入逾時，請確認網路連線後重新整理頁面。</div>
   <div id="zoom-bar" style="display:none;">
     <div class="bar-row">
+      <button id="btn-river" type="button">關閉河流</button>
       <button id="btn-ema" type="button">啟用EMA</button>
       <button id="btn-ema-edit" type="button" disabled>編輯</button>
     </div>
@@ -1772,8 +1774,11 @@ page_template = """<!DOCTYPE html>
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
     // 淺色／深色各一組，避開 K 棒紅綠與河流色帶
     const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#4c6ef5"];
-    const EMA_DARK = ["#38bdf8", "#a78bfa", "#fbbf24", "#2dd4bf", "#4c6ef5"];
+    const EMA_DARK = ["#38bdf8", "#a78bfa", "#fbbf24", "#a3e635", "#4c6ef5"];
     let EMA_COLORS = EMA_DARK;
+
+    let riverOn = true;
+    try { if (typeof window.parent.__peRiverOn === "boolean") riverOn = window.parent.__peRiverOn; } catch (e) {}
 
     let ema = { on: false, p: [5, 10, 20, 60, 240] };
     // 存在外層頁面：切換週期／股票時保留，重新整理頁面即回到預設（未啟用）
@@ -1792,6 +1797,7 @@ page_template = """<!DOCTYPE html>
       });
     }
 
+    const btnRiver = document.getElementById("btn-river");
     const btnEma = document.getElementById("btn-ema");
     const btnEdit = document.getElementById("btn-ema-edit");
     const modal = document.getElementById("ema-modal");
@@ -1866,6 +1872,17 @@ page_template = """<!DOCTYPE html>
       });
     }
 
+    function drawRiver() {
+      try { window.parent.__peRiverOn = riverOn; } catch (e) {}
+      const riverIdx = [];
+      gd.data.forEach(function (t, i) { if (t.meta === "river") riverIdx.push(i); });
+      btnRiver.disabled = riverIdx.length === 0;
+      btnRiver.textContent = riverOn ? "關閉河流" : "啟動河流";
+      if (!riverIdx.length) return;
+      Plotly.restyle(gd, { visible: riverOn }, riverIdx);
+    }
+
+    btnRiver.addEventListener("click", function () { riverOn = !riverOn; drawRiver(); });
     btnEma.addEventListener("click", function () { ema.on = !ema.on; drawEma(); });
     btnEdit.addEventListener("click", function () {
       fields.innerHTML = EMA_NAMES.map(function (name, i) {
@@ -2089,6 +2106,7 @@ page_template = """<!DOCTYPE html>
     syncFrameHeight();
     syncTheme();
     applyTheme();
+    drawRiver();
     drawEma();
     fitPriceYAxisTicks();
     // 使用者切換主題時即時同步
