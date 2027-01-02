@@ -51,7 +51,7 @@ st.markdown(
 )
 
 
-WINDOW_YEARS = 6  # 畫面一次最多顯示的年數（預設約 1 年），更早的資料可左右滑動查看
+WINDOW_YEARS = 5  # 畫面一次最多顯示的年數（預設約 1 年），更早的資料可左右滑動查看
 HISTORY_START = "1990-01-01"  # 抓取全部可取得的歷史資料
 
 
@@ -978,6 +978,35 @@ else:
         value="2330",
         help="台股清單暫時無法載入，請直接輸入股票代號或稍後再試。",
     )
+
+# 點選搜尋欄時清空原有文字，直接輸入新代號；沒選新股票就離開則自動帶回原本的股票
+st.html(
+    """
+    <script>
+    (function () {
+      if (window.__stockSearchClear) return;
+      window.__stockSearchClear = true;
+      const isBox = function (el) { return el && el.matches && el.matches('input[aria-label="台股搜尋"]'); };
+      // 只清除「完整的已選股票」（代號＋空格＋名稱），打到一半的字一律保留
+      const clear = function (el) {
+        if (el.readOnly || !/^\\d{4} /.test(el.value)) return;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, "");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      // 剛取得焦點時清空（延後一拍，等元件自己的焦點處理完成）
+      document.addEventListener("focusin", function (e) {
+        // isTrusted=false 是元件內部模擬的焦點事件（例如剛選完股票），不可清空
+        if (e.isTrusted && isBox(e.target)) setTimeout(function () { clear(e.target); }, 0);
+      });
+      // 游標仍在欄位內又點一次時也清空
+      document.addEventListener("click", function (e) {
+        if (isBox(e.target)) clear(e.target);
+      });
+    })();
+    </script>
+    """,
+    unsafe_allow_javascript=True,
+)
 
 metric_kind = st.radio("顯示指標", ["PE", "PB"], index=0, horizontal=True)
 is_pe = metric_kind == "PE"
@@ -2488,6 +2517,6 @@ with st.expander("ℹ️ 計算方式與資料注意事項"):
         - 本益比只適用於正 EPS；虧損期間（TTM EPS ≤ 0）不繪製河流，並於主圖背景以淡灰底色區塊標示。
         - 120 倍是歷史百分位統計的極端值排除門檻，不代表股票合理本益比上限。
         - 股淨比採用 FinMind 提供的交易所每日 PBR；每股淨值以「收盤價 ÷ PBR」反推，因 PBR 僅到小數兩位，淨值線可能有些微抖動。
-        - 分位數河流與中位數以近 6 年資料計算，縮放或滑動不會改變倍數。
+        - 分位數河流與中位數以近 5 年資料計算，縮放或滑動不會改變倍數。
         """
     )
