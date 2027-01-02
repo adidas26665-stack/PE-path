@@ -1774,7 +1774,7 @@ page_template = """<!DOCTYPE html>
     const EMA_NAMES = ["5日線", "10日線", "月線", "季線", "年線"];
     // 淺色／深色各一組，避開 K 棒紅綠與河流色帶
     const EMA_LIGHT = ["#db2777", "#7c3aed", "#0e7490", "#7c4a2d", "#4c6ef5"];
-    const EMA_DARK = ["#38bdf8", "#a78bfa", "#fbbf24", "#a3e635", "#4c6ef5"];
+    const EMA_DARK = ["#38bdf8", "#a78bfa", "#fbbf24", "#2dd4bf", "#4c6ef5"];
     let EMA_COLORS = EMA_DARK;
 
     let riverOn = true;
