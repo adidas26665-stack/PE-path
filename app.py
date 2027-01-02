@@ -1828,6 +1828,22 @@ page_template = """<!DOCTYPE html>
       btnEma.textContent = ema.on ? "關閉EMA" : "啟用EMA";
       btnEdit.disabled = !ema.on;
       emaVals = ema.on ? ema.p.map(calcEma) : [];
+
+      // 先鎖定當下各軸範圍，避免 addTraces/deleteTraces 觸發 Plotly 自動縮放與兩段跳動
+      const fl = gd._fullLayout;
+      const keepRange = {};
+      if (fl.xaxis && fl.xaxis.range) {
+        const xr = fl.xaxis.range.slice();
+        keepRange["xaxis.range"] = xr;
+        keepRange["xaxis2.range"] = xr;
+      }
+      if (fl.yaxis && fl.yaxis.range) {
+        keepRange["yaxis.range"] = fl.yaxis.range.slice();
+      }
+      if (fl.yaxis2 && fl.yaxis2.range) {
+        keepRange["yaxis2.range"] = fl.yaxis2.range.slice();
+      }
+
       const old = [];
       gd.data.forEach(function (t, i) { if (t.meta === "ema") old.push(i); });
       const removed = old.length ? Plotly.deleteTraces(gd, old) : Promise.resolve();
@@ -1836,13 +1852,19 @@ page_template = """<!DOCTYPE html>
         return Plotly.addTraces(gd, emaVals.map(function (y, i) {
           return {
             type: "scatter", mode: "lines", meta: "ema",
+            xaxis: "x", yaxis: "y",
+            showlegend: false,
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
             line: { color: EMA_COLORS[i], width: 1.3 },
             hovertemplate: EMA_NAMES[i] + "：%{y:.2f}<extra></extra>"
           };
         }));
-      }).then(applyZoomRange);
+      }).then(function () {
+        if (Object.keys(keepRange).length) {
+          return Plotly.relayout(gd, keepRange);
+        }
+      });
     }
 
     btnEma.addEventListener("click", function () { ema.on = !ema.on; drawEma(); });
@@ -1883,9 +1905,6 @@ page_template = """<!DOCTYPE html>
 
       let minP = Infinity, maxP = -Infinity, maxV = 0;
       for (let i = startIdx; i <= endIdx; i++) {
-        emaVals.forEach(function (line) {
-          if (line[i] !== null) { minP = Math.min(minP, line[i]); maxP = Math.max(maxP, line[i]); }
-        });
         const row = DATA[i];
         if (row[7] !== null && row[7] < minP) minP = row[7];
         if (row[8] !== null && row[8] > maxP) maxP = row[8];
