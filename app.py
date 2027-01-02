@@ -1853,7 +1853,6 @@ page_template = """<!DOCTYPE html>
           return {
             type: "scatter", mode: "lines", meta: "ema",
             xaxis: "x", yaxis: "y",
-            showlegend: false,
             x: DATA.map(function (r) { return r[0]; }), y: y,
             name: EMA_NAMES[i] + "(" + ema.p[i] + ")",
             line: { color: EMA_COLORS[i], width: 1.3 },
